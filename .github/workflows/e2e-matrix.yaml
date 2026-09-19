@@ -54,6 +54,13 @@ jobs:
           - Subnet
           - Utilization
           - Windows
+        dual_stack:
+          - false
+        include:
+          - suite: Integration
+            dual_stack: true
+          - suite: Windows
+            dual_stack: true
     permissions:
       contents: read
       statuses: write
@@ -63,6 +70,8 @@ jobs:
       suite: ${{ matrix.suite }}
       location: ${{ inputs.location }}
       provision_mode: ${{ inputs.provision_mode || 'aksmachineapi' }}
+      dual_stack: ${{ matrix.dual_stack }}
+      skip_unsupported_matrix_lanes: true
       k8s_version: ${{ inputs.k8s_version }}
       azure_vm_size: ${{ inputs.azure_vm_size }}
     secrets:

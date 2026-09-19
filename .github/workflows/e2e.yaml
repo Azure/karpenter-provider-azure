@@ -15,6 +15,14 @@ on:
         type: string
         description: "the karpenter provisioning mode to run the e2e test in"
         default: "aksscriptless"
+      dual_stack:
+        type: boolean
+        description: "create a dual-stack cluster and validate IPv4/IPv6 behavior"
+        default: false
+      skip_unsupported_matrix_lanes:
+        type: boolean
+        description: "skip Machine-only lanes when a matrix intentionally includes non-Machine modes"
+        default: false
       k8s_version:
         type: string
         description: "the kubernetes version to use (e.g., 1.31). If empty, uses AKS default."
@@ -89,6 +97,10 @@ on:
           - aksscriptless
           - aksmachineapi
           # - aksmachineapiheaderbatch # Removed currently as only aksmanagedap can do batch anyway
+      dual_stack:
+        type: boolean
+        description: "create a dual-stack cluster and validate IPv4/IPv6 behavior"
+        default: false
       azure_vm_size:
         type: string
         description: "the azure vm size to use for the e2e test (set to empty string to allow AKS to default)"
@@ -104,11 +116,16 @@ env:
 
 jobs:
   run-suite:
-    name: suite-${{ inputs.suite }}
-    # Windows is only provisionable via the AKS Machine API. Skip the suite outright for other
-    # provisioning modes rather than overriding the requested mode for this one suite, which would
-    # otherwise install Karpenter in a different mode than the cluster was created for.
-    if: inputs.suite != 'Windows' || inputs.provision_mode == 'aksmachineapi' || inputs.provision_mode == 'aksmachineapiheaderbatch'
+    name: suite-${{ inputs.suite }}${{ inputs.dual_stack && '-dualstack' || '' }}
+    # The matrix intentionally contains Machine-only lanes for both provision modes and may skip
+    # unsupported combinations. Direct requests always reach create-cluster validation so explicit
+    # unsupported Windows or dual-stack requests fail instead of producing a skipped green workflow.
+    if: >-
+      !inputs.skip_unsupported_matrix_lanes ||
+      (
+        (!inputs.dual_stack || inputs.provision_mode == 'aksmachineapi' || inputs.provision_mode == 'aksmachineapiheaderbatch') &&
+        (inputs.suite != 'Windows' || inputs.provision_mode == 'aksmachineapi' || inputs.provision_mode == 'aksmachineapiheaderbatch')
+      )
     runs-on: karpenter-ci-1es-pool
     permissions:
       contents: read
@@ -185,20 +202,23 @@ jobs:
         env:
           SUITE: ${{ inputs.suite }}
           PROVISION_MODE: ${{ inputs.provision_mode }}
+          DUAL_STACK: ${{ inputs.dual_stack }}
         run: |
-          RG_NAME=$(echo karpenter-e2e-"$SUITE"-"$PROVISION_MODE"-${{ github.run_id }} | awk '{print tolower($0)}')
+          TOPOLOGY=$([[ "$DUAL_STACK" == "true" ]] && printf dualstack || printf ipv4)
+          RG_NAME=$(echo karpenter-e2e-"$SUITE"-"$PROVISION_MODE"-"$TOPOLOGY"-${{ github.run_id }} | awk '{print tolower($0)}')
           echo "Using resource group name \"$RG_NAME\""
           echo "RG_NAME=$RG_NAME" >> "$GITHUB_ENV"
       - name: generate acr name
         env:
           SUITE: ${{ inputs.suite }}
           PROVISION_MODE: ${{ inputs.provision_mode }}
+          DUAL_STACK: ${{ inputs.dual_stack }}
         run: |
           ACR_PREFIX=$(echo "$SUITE" | awk '{print tolower($0)}')
           if [[ "$ACR_PREFIX" == *windows* ]]; then
             ACR_PREFIX="${ACR_PREFIX//windows/win}"
           fi
-          MODE_HASH=$(printf '%s' "$PROVISION_MODE" | sha256sum | cut -c1-8)
+          MODE_HASH=$(printf '%s' "$PROVISION_MODE-$DUAL_STACK" | sha256sum | cut -c1-8)
           ACR_NAME="${ACR_PREFIX}${MODE_HASH}acr${{ github.run_id }}"
           echo "Using acr name \"$ACR_NAME\""
           echo "ACR_NAME=$ACR_NAME" >> "$GITHUB_ENV"
@@ -233,11 +253,9 @@ jobs:
           location: ${{ inputs.location }}
           k8s_version: ${{ inputs.k8s_version }}
           provision_mode: ${{ inputs.provision_mode }}
-          identity_type: ${{ (inputs.suite == 'Machine' || (inputs.suite == 'CapacityReservation' && (inputs.provision_mode == 'aksmachineapi' || inputs.provision_mode == 'aksmachineapiheaderbatch'))) && 'UserAssigned' || 'SystemAssigned' }}
+          suite: ${{ inputs.suite }}
           azure_vm_size: ${{ inputs.azure_vm_size }}
-          # Windows contexts in Drift and Consolidation need the dedicated non-Cilium cluster,
-          # but scriptless runs retain the default Linux-only topology and skip those contexts.
-          windows_ready: ${{ inputs.suite == 'Windows' || ((inputs.suite == 'Drift' || inputs.suite == 'Consolidation') && (inputs.provision_mode == 'aksmachineapi' || inputs.provision_mode == 'aksmachineapiheaderbatch')) }}
+          dual_stack: ${{ inputs.dual_stack }}
           # The shared mpool name already satisfies the Windows machines-pool limit of six characters.
           aks_machines_pool_name: mpool
       - name: install karpenter
@@ -263,6 +281,7 @@ jobs:
           GIT_REF: ${{ github.sha }}
           PROVISION_MODE: ${{ inputs.provision_mode }}
           AKS_MACHINES_POOL_NAME: mpool
+          E2E_EXPECT_DUAL_STACK: ${{ inputs.dual_stack && 'true' || 'false' }}
         run: |
           make az-creds
           make e2etests

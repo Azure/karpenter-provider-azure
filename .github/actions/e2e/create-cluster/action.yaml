@@ -25,6 +25,9 @@ inputs:
   provision_mode:
     description: "The karpenter provisioning mode to run the e2e test in"
     default: "aksscriptless"
+  suite:
+    description: "The E2E suite whose cluster capabilities are being prepared"
+    required: true
   identity_type:
     description: "The type of managed identity for the cluster (SystemAssigned or UserAssigned)"
     required: false
@@ -33,8 +36,8 @@ inputs:
     description: "the azure vm size to use for the e2e test (set to empty string to allow AKS to default)"
     required: false
     default: ""
-  windows_ready:
-    description: "When 'true', create a cluster that can host Windows nodes: Azure CNI overlay networking (Windows does not support the Cilium dataplane) plus a windowsProfile, instead of the default Cilium cluster"
+  dual_stack:
+    description: "When 'true', create the cluster with IPv4 and IPv6 pod and service CIDRs"
     required: false
     default: "false"
   aks_machines_pool_name:
@@ -58,9 +61,46 @@ runs:
         AZURE_VM_SIZE: ${{ inputs.azure_vm_size }}
         K8S_VERSION: ${{ inputs.k8s_version }}
         PROVISION_MODE: ${{ inputs.provision_mode }}
+        TEST_SUITE: ${{ inputs.suite }}
+        IDENTITY_TYPE: ${{ inputs.identity_type }}
         AKS_MACHINES_POOL_NAME: ${{ inputs.aks_machines_pool_name }}
+        AKS_DUAL_STACK: ${{ inputs.dual_stack }}
       run: |
-        if [ "${{ inputs.windows_ready }}" = "true" ]; then
+        suite="$(printf '%s' "$TEST_SUITE" | tr '[:upper:]' '[:lower:]')"
+        machine_api=false
+        if [[ "$PROVISION_MODE" == "aksmachineapi" || "$PROVISION_MODE" == "aksmachineapiheaderbatch" ]]; then
+          machine_api=true
+        fi
+        if [[ "$AKS_DUAL_STACK" == "true" && "$machine_api" != "true" ]]; then
+          echo "dual_stack=true requires a Machine API provision mode" >&2
+          exit 1
+        fi
+        if [[ "$AKS_DUAL_STACK" == "true" && "$suite" != "integration" && "$suite" != "windows" ]]; then
+          echo "dual_stack=true is only supported by the Integration and Windows suites" >&2
+          exit 1
+        fi
+        if [[ "$suite" == "windows" && "$machine_api" != "true" ]]; then
+          echo "the Windows suite requires a Machine API provision mode" >&2
+          exit 1
+        fi
+
+        windows_ready=false
+        identity_type="$IDENTITY_TYPE"
+        case "$suite" in
+          machine) identity_type="UserAssigned" ;;
+          capacityreservation)
+            if [[ "$machine_api" == "true" ]]; then
+              identity_type="UserAssigned"
+            fi
+            ;;
+          windows|drift|consolidation)
+            if [[ "$machine_api" == "true" ]]; then
+              windows_ready=true
+            fi
+            ;;
+        esac
+
+        if [ "$windows_ready" = "true" ]; then
           echo "Creating dedicated Windows-capable cluster (Azure CNI overlay + windowsProfile)"
           # Generate a throwaway Windows admin password for this ephemeral cluster (meets Windows
           # complexity: upper, lower, digit, special). Mask it so it never appears in logs. The RP
@@ -70,7 +110,7 @@ runs:
           echo "::add-mask::$WINDOWS_ADMIN_PASSWORD"
           export WINDOWS_ADMIN_PASSWORD
           make ci-mkcluster-all-windows
-        elif [ "${{ inputs.identity_type }}" = "UserAssigned" ]; then
+        elif [ "$identity_type" = "UserAssigned" ]; then
           echo "Creating cluster with user-assigned managed identity"
           make ci-mkcluster-all-userassigned
         else
