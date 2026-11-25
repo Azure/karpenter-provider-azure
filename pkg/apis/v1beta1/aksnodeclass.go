@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Azure/skewer"
 	"github.com/mitchellh/hashstructure/v2"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 )
@@ -154,7 +156,8 @@ func (a *ArtifactStreaming) IsEnabled(arch string) bool {
 // +kubebuilder:validation:XValidation:message="localDNS is not supported for Windows image families",rule="!has(self.localDNS) || self.localDNS.mode == 'Disabled' || !has(self.imageFamily) || !(self.imageFamily in ['Windows2022','Windows2025'])"
 // +kubebuilder:validation:XValidation:message="AzureContainerLinux requires security.trustedLaunch.vtpm and security.trustedLaunch.secureBoot to be explicitly set to true",rule="!has(self.imageFamily) || self.imageFamily != 'AzureContainerLinux' || (has(self.security) && has(self.security.trustedLaunch) && has(self.security.trustedLaunch.vtpm) && self.security.trustedLaunch.vtpm && has(self.security.trustedLaunch.secureBoot) && self.security.trustedLaunch.secureBoot)"
 // +kubebuilder:validation:XValidation:message="AzureContainerLinux requires an OS disk of at least 60 GB",rule="!has(self.imageFamily) || self.imageFamily != 'AzureContainerLinux' || !has(self.osDiskSizeGB) || self.osDiskSizeGB >= 60"
-// +kubebuilder:validation:XValidation:message="security.confidentialVM is only supported for AzureContainerLinux",rule="!has(self.security) || !has(self.security.confidentialVM) || !self.security.confidentialVM || (has(self.imageFamily) && self.imageFamily == 'AzureContainerLinux')"
+// +kubebuilder:validation:XValidation:message="security.confidentialVM is only supported for AzureContainerLinux, Ubuntu, and Ubuntu2404",rule="!has(self.security) || !has(self.security.confidentialVM) || !self.security.confidentialVM || !has(self.imageFamily) || self.imageFamily in ['AzureContainerLinux', 'Ubuntu', 'Ubuntu2404']"
+// +kubebuilder:validation:XValidation:message="Ubuntu confidentialVM does not support FIPS or TrustedLaunch",rule="!has(self.security) || !has(self.security.confidentialVM) || !self.security.confidentialVM || (has(self.imageFamily) && self.imageFamily == 'AzureContainerLinux') || ((!has(self.fipsMode) || self.fipsMode != 'FIPS') && (!has(self.security.trustedLaunch) || ((!has(self.security.trustedLaunch.vtpm) || !self.security.trustedLaunch.vtpm) && (!has(self.security.trustedLaunch.secureBoot) || !self.security.trustedLaunch.secureBoot))))"
 // +kubebuilder:validation:XValidation:message="kubelet.failSwapOn must be set to false when linuxOSConfig.swapFileSize is specified",rule="!has(self.linuxOSConfig) || !has(self.linuxOSConfig.swapFileSize) || (has(self.kubelet) && has(self.kubelet.failSwapOn) && self.kubelet.failSwapOn == false)"
 // +kubebuilder:validation:XValidation:message="workloadRuntime KataVmIsolation requires imageFamily AzureLinux",rule="has(self.workloadRuntime) && self.workloadRuntime == 'KataVmIsolation' ? (has(self.imageFamily) && self.imageFamily == 'AzureLinux') : true"
 // +kubebuilder:validation:XValidation:message="workloadRuntime KataVmIsolation is not supported with fipsMode FIPS",rule="has(self.workloadRuntime) && self.workloadRuntime == 'KataVmIsolation' ? (!has(self.fipsMode) || self.fipsMode != 'FIPS') : true"
@@ -1102,6 +1105,25 @@ func (in *AKSNodeClass) GetNodePublicIPTags() []IPTag {
 // IsConfidentialVMEnabled returns whether new nodes must be confidential VM hosts.
 func (in *AKSNodeClass) IsConfidentialVMEnabled() bool {
 	return in.Spec.Security != nil && lo.FromPtr(in.Spec.Security.ConfidentialVM)
+}
+
+// IsConfidentialVMImage requires a usable ID and an explicit, exclusive SNP discriminator.
+// Inspect the raw requirements so duplicate keys cannot hide malformed persisted status.
+func (in NodeImage) IsConfidentialVMImage() bool {
+	if in.ID == "" {
+		return false
+	}
+	found := false
+	for _, requirement := range in.Requirements {
+		if requirement.Key != LabelSKUConfidentialComputingType {
+			continue
+		}
+		if found || requirement.Operator != corev1.NodeSelectorOpIn || len(requirement.Values) != 1 || requirement.Values[0] != skewer.ConfidentialComputingTypeSNP {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func (in *AKSNodeClass) IsVTPMEnabled() bool {

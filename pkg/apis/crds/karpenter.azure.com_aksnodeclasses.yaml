@@ -2545,10 +2545,18 @@ spec:
             - message: AzureContainerLinux requires an OS disk of at least 60 GB
               rule: '!has(self.imageFamily) || self.imageFamily != ''AzureContainerLinux''
                 || !has(self.osDiskSizeGB) || self.osDiskSizeGB >= 60'
-            - message: security.confidentialVM is only supported for AzureContainerLinux
+            - message: security.confidentialVM is only supported for AzureContainerLinux,
+                Ubuntu, and Ubuntu2404
+              rule: '!has(self.security) || !has(self.security.confidentialVM) ||
+                !self.security.confidentialVM || !has(self.imageFamily) || self.imageFamily
+                in [''AzureContainerLinux'', ''Ubuntu'', ''Ubuntu2404'']'
+            - message: Ubuntu confidentialVM does not support FIPS or TrustedLaunch
               rule: '!has(self.security) || !has(self.security.confidentialVM) ||
                 !self.security.confidentialVM || (has(self.imageFamily) && self.imageFamily
-                == ''AzureContainerLinux'')'
+                == ''AzureContainerLinux'') || ((!has(self.fipsMode) || self.fipsMode
+                != ''FIPS'') && (!has(self.security.trustedLaunch) || ((!has(self.security.trustedLaunch.vtpm)
+                || !self.security.trustedLaunch.vtpm) && (!has(self.security.trustedLaunch.secureBoot)
+                || !self.security.trustedLaunch.secureBoot))))'
             - message: kubelet.failSwapOn must be set to false when linuxOSConfig.swapFileSize
                 is specified
               rule: '!has(self.linuxOSConfig) || !has(self.linuxOSConfig.swapFileSize)

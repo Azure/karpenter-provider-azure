@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,6 +41,7 @@ import (
 	template "github.com/Azure/karpenter-provider-azure/pkg/providers/launchtemplate/parameters"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/localdns"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils"
+	"github.com/Azure/skewer"
 	"github.com/samber/lo"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -350,7 +352,40 @@ func evictionGracePeriodMap(config *v1beta1.EvictionSoftGracePeriod) map[string]
 func getSupportedImages(familyName *string, fipsMode *v1beta1.FIPSMode, kubernetesVersion string, useSIG bool, trustedLaunch bool, kataEnabled bool) []types.DefaultImageOutput {
 	// TODO: Options aren't used within DefaultImages, so safe to be using nil here. Refactor so we don't actually need to pass in Options for getting DefaultImage.
 	imageFamily := GetImageFamily(familyName, fipsMode, trustedLaunch, kubernetesVersion, nil)
-	return imageFamily.DefaultImages(useSIG, fipsMode, trustedLaunch, kataEnabled)
+	images := imageFamily.DefaultImages(useSIG, fipsMode, trustedLaunch, kataEnabled)
+	family := lo.FromPtr(familyName)
+	supportsCVM := family == "" || family == v1beta1.UbuntuImageFamily || family == v1beta1.Ubuntu2404ImageFamily
+	if !supportsCVM || !useSIG || lo.FromPtr(fipsMode) == v1beta1.FIPSModeFIPS || trustedLaunch || kataEnabled {
+		return images
+	}
+	// Generic Ubuntu uses 20.04 for CVM before 1.34; ordinary nodes retain 22.04.
+	definition, distro := Ubuntu2004Gen2CVMImageDefinition, "aks-ubuntu-containerd-20.04-cvm-gen2"
+	if family == v1beta1.Ubuntu2404ImageFamily || UseUbuntu2404(kubernetesVersion) {
+		definition, distro = Ubuntu2404Gen2CVMImageDefinition, "aks-ubuntu-containerd-24.04-cvm-gen2"
+	}
+	return append(images, types.DefaultImageOutput{
+		GalleryResourceGroup: AKSUbuntuResourceGroup,
+		GalleryName:          AKSUbuntuGalleryName,
+		ImageDefinition:      definition,
+		Distro:               distro,
+		Requirements: scheduling.NewRequirements(
+			scheduling.NewRequirement(corev1.LabelArchStable, corev1.NodeSelectorOpIn, karpv1.ArchitectureAmd64),
+			scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, corev1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
+			scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, skewer.ConfidentialComputingTypeSNP),
+		),
+	})
+}
+
+// IsCompatibleConfidentialMachineImage checks a stored Machine image against supported
+// definitions, not current gallery availability. Previously published versions remain reusable.
+func IsCompatibleConfidentialMachineImage(nodeClass *v1beta1.AKSNodeClass, instanceType *cloudprovider.InstanceType, kubernetesVersion, nodeImageVersion string) bool {
+	return lo.ContainsBy(getSupportedImages(nodeClass.Spec.ImageFamily, nodeClass.Spec.FIPSMode, kubernetesVersion, true, nodeClass.IsTrustedLaunchEnabled(), nodeClass.IsKataEnabled()), func(image types.DefaultImageOutput) bool {
+		confidential := image.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType)
+		prefix := image.GalleryName + "-" + image.ImageDefinition + "-"
+		return confidential.Len() == 1 && confidential.Has(skewer.ConfidentialComputingTypeSNP) &&
+			instanceType.Requirements.Compatible(image.Requirements, v1beta1.AllowUndefinedWellKnownAndRestrictedLabels) == nil &&
+			strings.HasPrefix(nodeImageVersion, prefix) && len(nodeImageVersion) > len(prefix)
+	})
 }
 
 func GetImageFamily(familyName *string, fipsMode *v1beta1.FIPSMode, trustedLaunch bool, kubernetesVersion string, parameters *template.StaticParameters) ImageFamily {
@@ -407,9 +442,8 @@ func (r *defaultResolver) ResolveNodeImageFromNodeClass(nodeClass *v1beta1.AKSNo
 	if err != nil {
 		return "", err
 	}
-	requiresSNP := lo.FromPtr(nodeClass.Spec.ImageFamily) == v1beta1.AzureContainerLinuxImageFamily &&
-		instanceType.Requirements.Has(v1beta1.LabelSKUConfidentialComputingType) &&
-		instanceType.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Has("SNP")
+	requiresSNP := instanceType.Requirements.Has(v1beta1.LabelSKUConfidentialComputingType) &&
+		instanceType.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Has(skewer.ConfidentialComputingTypeSNP)
 	// Status intentionally retains both security types for existing-node lifecycle
 	// operations. Never resolve a new launch across the requested security boundary.
 	if requiresSNP != nodeClass.IsConfidentialVMEnabled() {
@@ -417,10 +451,8 @@ func (r *defaultResolver) ResolveNodeImageFromNodeClass(nodeClass *v1beta1.AKSNo
 	}
 	for _, availableImage := range nodeImages {
 		imageRequirements := scheduling.NewNodeSelectorRequirements(availableImage.Requirements...)
-		// Persisted pre-upgrade TL images lack the discriminator and must not match SNP instances.
-		if requiresSNP && (!imageRequirements.Has(v1beta1.LabelSKUConfidentialComputingType) ||
-			imageRequirements.Get(v1beta1.LabelSKUConfidentialComputingType).Operator() != corev1.NodeSelectorOpIn ||
-			!imageRequirements.Get(v1beta1.LabelSKUConfidentialComputingType).Has("SNP")) {
+		// Persisted ordinary images lack the discriminator and must not match SNP instances.
+		if requiresSNP && !availableImage.IsConfidentialVMImage() {
 			continue
 		}
 		if err := instanceType.Requirements.Compatible(

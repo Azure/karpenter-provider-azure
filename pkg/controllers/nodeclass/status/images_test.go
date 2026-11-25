@@ -124,7 +124,7 @@ func getExpectedTestCommunityImages(
 }
 
 func getExpectedTestSIGImages(version string) []v1beta1.NodeImage {
-	nodeClass := test.AKSNodeClass(test.WithVersionBasedDefaults(env.Version))
+	nodeClass := test.AKSNodeClass()
 	nodeClass.Status.KubernetesVersion = lo.ToPtr(testK8sVersion)
 	test.ApplySIGImagesWithVersion(nodeClass, version)
 	return nodeClass.Status.Images
@@ -243,7 +243,6 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 				ExpectObjectReconciled(ctx, env.Client, controller, nodeClass)
 				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
 
-				Expect(len(nodeClass.Status.Images)).To(Equal(3))
 				Expect(nodeClass.Status.Images).To(HaveExactElements(testCase.expectedImages(testCase.latestVersion)))
 				Expect(nodeClass.StatusConditions().IsTrue(v1beta1.ConditionTypeImagesReady)).To(BeTrue())
 			})
@@ -522,7 +521,7 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 		test.ApplySIGImagesWithVersion(nodeClass, newSIGImageVersion)
 		expectedImages := nodeClass.Status.Images
 		test.ApplySIGImagesWithVersion(nodeClass, oldSIGImageVersion)
-		// Pre-upgrade status contains only TL images, without the new SNP/None discriminator.
+		// Pre-upgrade status contains only TL images, without an SNP discriminator.
 		nodeClass.Status.Images = nodeClass.Status.Images[:2]
 		for i := range nodeClass.Status.Images {
 			expectedImages[i].ID = nodeClass.Status.Images[i].ID
@@ -551,13 +550,13 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 		Expect(nodeClass.StatusConditions().IsTrue(v1beta1.ConditionTypeImagesReady)).To(BeTrue())
 		Expect(lo.FromPtr(nodeClass.Status.ObservedVersions.LatestImageVersion)).To(Equal(newSIGImageVersion))
 		for i, image := range nodeClass.Status.Images {
-			expectedType := "None"
 			if i == 2 {
-				expectedType = "SNP"
+				Expect(image.IsConfidentialVMImage()).To(BeTrue())
+			} else {
+				Expect(lo.ContainsBy(image.Requirements, func(req corev1.NodeSelectorRequirement) bool {
+					return req.Key == v1beta1.LabelSKUConfidentialComputingType
+				})).To(BeFalse())
 			}
-			Expect(image.Requirements).To(ContainElement(corev1.NodeSelectorRequirement{
-				Key: v1beta1.LabelSKUConfidentialComputingType, Operator: corev1.NodeSelectorOpIn, Values: []string{expectedType},
-			}))
 		}
 		imageID, err := resolver.ResolveNodeImageFromNodeClass(nodeClass, instanceType)
 		Expect(err).ToNot(HaveOccurred())
@@ -576,6 +575,106 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 		_, err = imageReconciler.Reconcile(ctx, nodeClass)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(nodeClass.Status.Images).To(HaveExactElements(expectedImages))
+	},
+		Entry("non-FIPS", v1beta1.FIPSModeDisabled),
+		Entry("FIPS", v1beta1.FIPSModeFIPS),
+	)
+
+	DescribeTable("should reconcile missing confidential images without upgrading ordinary images outside maintenance", func(fipsMode v1beta1.FIPSMode) {
+		ctx = test.Options(test.OptionsFields{UseSIG: lo.ToPtr(true)}).ToContext(ctx)
+		nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)
+		nodeClass.Spec.FIPSMode = lo.ToPtr(fipsMode)
+		nodeClass.Spec.Security = &v1beta1.Security{
+			ConfidentialVM: lo.ToPtr(true),
+			TrustedLaunch:  &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)},
+		}
+		nodeClass.Status.KubernetesVersion = lo.ToPtr(testK8sVersion)
+		nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeKubernetesVersionReady)
+		definitions := []string{imagefamily.AzureContainerLinuxGen2ImageDefinition, imagefamily.AzureContainerLinuxGen2ArmImageDefinition}
+		cvmDefinition := imagefamily.AzureContainerLinuxGen2CVMImageDefinition
+		if fipsMode == v1beta1.FIPSModeFIPS {
+			definitions = []string{imagefamily.AzureContainerLinuxGen2FIPSImageDefinition, imagefamily.AzureContainerLinuxGen2ArmFIPSImageDefinition}
+			cvmDefinition = imagefamily.AzureContainerLinuxGen2FIPSCVMImageDefinition
+		}
+		azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = lo.Map(definitions, func(definition string, _ int) *armcontainerservice.NodeImageVersion {
+			return &armcontainerservice.NodeImageVersion{OS: lo.ToPtr("AKSAzureLinux"), SKU: lo.ToPtr(definition), Version: lo.ToPtr(oldSIGImageVersion)}
+		})
+		ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
+		imageReconciler := status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, "kube-system")
+		result, err := imageReconciler.Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+		Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("ConfidentialVMImageNotFound"))
+		Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).IsFalse()).To(BeTrue())
+		Expect(nodeClass.Status.Images).To(HaveLen(2))
+		ordinaryImages := append([]v1beta1.NodeImage{}, nodeClass.Status.Images...)
+		for _, image := range ordinaryImages {
+			Expect(image.ID).To(HaveSuffix("/versions/" + oldSIGImageVersion))
+			Expect(image.IsConfidentialVMImage()).To(BeFalse())
+		}
+
+		By("retrying with newer ordinary images while SNP remains missing")
+		for _, image := range azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions {
+			image.Version = lo.ToPtr(newSIGImageVersion)
+		}
+		azureEnv.NodeImagesCache.Flush()
+		_, err = imageReconciler.Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(nodeClass.Status.Images).To(Equal(ordinaryImages))
+		Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).IsFalse()).To(BeTrue())
+
+		By("allowing ordinary TL images when confidentialVM is false")
+		nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(false)
+		_, err = imageReconciler.Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(nodeClass.StatusConditions().IsTrue(v1beta1.ConditionTypeImagesReady)).To(BeTrue())
+		Expect(nodeClass.Status.Images).To(Equal(ordinaryImages))
+		nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(true)
+		_, err = imageReconciler.Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).IsFalse()).To(BeTrue())
+
+		By("recovering when SNP is published without upgrading existing ordinary images")
+		azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = append(azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions,
+			&armcontainerservice.NodeImageVersion{OS: lo.ToPtr("AKSAzureLinux"), SKU: lo.ToPtr(cvmDefinition), Version: lo.ToPtr(newSIGImageVersion)})
+		azureEnv.NodeImagesCache.Flush()
+		_, err = imageReconciler.Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(nodeClass.StatusConditions().IsTrue(v1beta1.ConditionTypeImagesReady)).To(BeTrue())
+		Expect(nodeClass.Status.Images).To(HaveLen(3))
+		Expect(nodeClass.Status.Images[:2]).To(Equal(ordinaryImages))
+		Expect(nodeClass.Status.Images[2].IsConfidentialVMImage()).To(BeTrue())
+		Expect(nodeClass.Status.Images[2].ID).To(HaveSuffix("/images/" + cvmDefinition + "/versions/" + newSIGImageVersion))
+	},
+		Entry("non-FIPS", v1beta1.FIPSModeDisabled),
+		Entry("FIPS", v1beta1.FIPSModeFIPS),
+	)
+
+	DescribeTable("should report missing confidential images even when the entire inventory is empty", func(fipsMode v1beta1.FIPSMode) {
+		ctx = test.Options(test.OptionsFields{UseSIG: lo.ToPtr(true)}).ToContext(ctx)
+		nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)
+		nodeClass.Spec.FIPSMode = lo.ToPtr(fipsMode)
+		nodeClass.Spec.Security = &v1beta1.Security{
+			ConfidentialVM: lo.ToPtr(true),
+			TrustedLaunch:  &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)},
+		}
+		nodeClass.Status.KubernetesVersion = lo.ToPtr(testK8sVersion)
+		nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeKubernetesVersionReady)
+		azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = []*armcontainerservice.NodeImageVersion{}
+		imageReconciler := status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, "")
+		for range 2 {
+			result, err := imageReconciler.Reconcile(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+			Expect(nodeClass.Status.Images).To(BeEmpty())
+			condition := nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady)
+			Expect(condition.IsFalse()).To(BeTrue())
+			Expect(condition.Reason).To(Equal("ConfidentialVMImageNotFound"))
+		}
+		nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(false)
+		_, err := imageReconciler.Reconcile(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("ImagesNotFound"))
 	},
 		Entry("non-FIPS", v1beta1.FIPSModeDisabled),
 		Entry("FIPS", v1beta1.FIPSModeFIPS),

@@ -30,8 +30,12 @@ import (
 	"github.com/blang/semver/v4"
 	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
+	corev1 "k8s.io/api/core/v1"
 	clocktesting "k8s.io/utils/clock/testing"
+	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
@@ -74,12 +78,13 @@ func renderExpectedSIGNodeImages(
 	fam imagefamily.ImageFamily,
 	fips *v1beta1.FIPSMode,
 	trustedLaunch bool,
+	cvmDefinition ...string,
 ) []imagefamily.NodeImage {
 	version := sigImageVersion
 	if _, ok := fam.(*imagefamily.AzureLinux); ok {
 		version = azureLinuxV2SIGImageVersion
 	}
-	return renderExpectedSIGNodeImagesWithVersion(fam, fips, version, trustedLaunch)
+	return renderExpectedSIGNodeImagesWithVersion(fam, fips, version, trustedLaunch, cvmDefinition...)
 }
 
 func renderExpectedSIGNodeImagesWithVersion(
@@ -87,12 +92,27 @@ func renderExpectedSIGNodeImagesWithVersion(
 	fips *v1beta1.FIPSMode,
 	version string,
 	trustedLaunch bool,
+	cvmDefinition ...string,
 ) []imagefamily.NodeImage {
 	defaultImages := fam.DefaultImages(true, fips, trustedLaunch, false)
 	out := make([]imagefamily.NodeImage, 0, len(defaultImages))
 	for _, img := range defaultImages {
 		id := imagefamily.BuildImageIDSIG(sigSubscription, img.GalleryResourceGroup, img.GalleryName, img.ImageDefinition, version)
 		out = append(out, imagefamily.NodeImage{ID: id, Version: version, Requirements: img.Requirements})
+	}
+	if _, ok := fam.(*imagefamily.Ubuntu2404); ok {
+		cvmDefinition = []string{imagefamily.Ubuntu2404Gen2CVMImageDefinition}
+	}
+	if len(cvmDefinition) > 0 && lo.FromPtr(fips) != v1beta1.FIPSModeFIPS && !trustedLaunch {
+		out = append(out, imagefamily.NodeImage{
+			ID:      imagefamily.BuildImageIDSIG(sigSubscription, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, cvmDefinition[0], version),
+			Version: version,
+			Requirements: scheduling.NewRequirements(
+				scheduling.NewRequirement(corev1.LabelArchStable, corev1.NodeSelectorOpIn, karpv1.ArchitectureAmd64),
+				scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, corev1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
+				scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, "SNP"),
+			),
+		})
 	}
 	return out
 }
@@ -125,6 +145,61 @@ var _ = Describe("NodeImageProvider tests", func() {
 		nodeClass = test.AKSNodeClass(test.WithVersionBasedDefaults(env.Version))
 		test.ApplyDefaultStatus(nodeClass, env, testOptions.UseSIG)
 	})
+
+	DescribeTable("should preserve CVM composition through List and latest-version caching", func(family *string, version, definition string) {
+		nodeClass.Spec.ImageFamily = family
+		nodeClass.Spec.FIPSMode = nil
+		nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(true)}
+		nodeClass.Status.KubernetesVersion = lo.ToPtr(version)
+		testOptions.UseSIG = true
+		testOptions.SIGSubscriptionID = sigSubscription
+		images, err := nodeImageProvider.List(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(images).To(HaveLen(4))
+		Expect(images[3].ID).To(Equal(imagefamily.BuildImageIDSIG(sigSubscription, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, definition, sigImageVersion)))
+		Expect(images[3].Version).To(Equal(sigImageVersion))
+		nodeClass.Status.Images = nil
+		for _, image := range images {
+			statusImage := v1beta1.NodeImage{ID: image.ID}
+			for _, requirement := range image.Requirements.NodeSelectorRequirements() {
+				statusImage.Requirements = append(statusImage.Requirements, corev1.NodeSelectorRequirement{Key: requirement.Key, Operator: requirement.Operator, Values: requirement.Values})
+			}
+			nodeClass.Status.Images = append(nodeClass.Status.Images, statusImage)
+		}
+		nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeImagesReady)
+		resolver := imagefamily.NewDefaultResolver(nil, nil, nil, nil)
+		for _, arch := range []string{karpv1.ArchitectureAmd64, karpv1.ArchitectureArm64} {
+			for _, generation := range []string{v1beta1.HyperVGenerationV1, v1beta1.HyperVGenerationV2} {
+				instance := &cloudprovider.InstanceType{Name: "test", Requirements: scheduling.NewRequirements(
+					scheduling.NewRequirement(corev1.LabelArchStable, corev1.NodeSelectorOpIn, arch),
+					scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, corev1.NodeSelectorOpIn, generation),
+					scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, "SNP"),
+				)}
+				id, err := resolver.ResolveNodeImageFromNodeClass(nodeClass, instance)
+				if arch == karpv1.ArchitectureAmd64 && generation == v1beta1.HyperVGenerationV2 {
+					Expect(err).ToNot(HaveOccurred())
+					Expect(id).To(Equal(images[3].ID))
+				} else {
+					Expect(err).To(HaveOccurred())
+				}
+			}
+		}
+		// A CVM-only response proves the latest-version path uses the composed inventory.
+		nodeImageVersionsAPI.OverrideNodeImageVersions = []*armcontainerservice.NodeImageVersion{{
+			OS: lo.ToPtr("AKSUbuntu"), SKU: lo.ToPtr(definition), Version: lo.ToPtr(laterSIGImageVersion),
+		}}
+		Expect(nodeImageProvider.GetLatestVersion(ctx, nodeClass)).To(Equal(laterSIGImageVersion))
+		cached, err := nodeImageProvider.List(ctx, nodeClass)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(cached).To(Equal(images))
+	},
+		Entry("default before 1.34", nil, "1.33.9", imagefamily.Ubuntu2004Gen2CVMImageDefinition),
+		Entry("default at 1.34", nil, "1.34.0", imagefamily.Ubuntu2404Gen2CVMImageDefinition),
+		Entry("Ubuntu before 1.34", lo.ToPtr(v1beta1.UbuntuImageFamily), "1.33.9", imagefamily.Ubuntu2004Gen2CVMImageDefinition),
+		Entry("Ubuntu at 1.34", lo.ToPtr(v1beta1.UbuntuImageFamily), "1.34.0", imagefamily.Ubuntu2404Gen2CVMImageDefinition),
+		Entry("explicit 2404 before 1.34", lo.ToPtr(v1beta1.Ubuntu2404ImageFamily), "1.33.9", imagefamily.Ubuntu2404Gen2CVMImageDefinition),
+		Entry("explicit 2404 at 1.34", lo.ToPtr(v1beta1.Ubuntu2404ImageFamily), "1.34.0", imagefamily.Ubuntu2404Gen2CVMImageDefinition),
+	)
 
 	Context("List CIG Images", func() {
 		It("should fail if KubernetesVersionReady is false", func() {
@@ -271,11 +346,11 @@ var _ = Describe("NodeImageProvider tests", func() {
 				Expect(images).To(HaveLen(len(definitions)))
 				for i, definition := range definitions {
 					Expect(images[i].ID).To(Equal(imagefamily.BuildImageIDSIG(sigSubscription, "AKS-AzureLinux", "AKSAzureLinux", definition, sigImageVersion)))
-					confidentialComputingType := "None"
 					if strings.HasSuffix(definition, "CVM") {
-						confidentialComputingType = "SNP"
+						Expect(images[i].Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Values()).To(ConsistOf("SNP"))
+					} else {
+						Expect(images[i].Requirements.Has(v1beta1.LabelSKUConfidentialComputingType)).To(BeFalse())
 					}
-					Expect(images[i].Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Values()).To(ConsistOf(confidentialComputingType))
 				}
 			},
 			Entry("default", nil, false, []string{"aclgen2TL", "aclgen2arm64TL", "aclgen2CVM"}),
@@ -419,7 +494,7 @@ var _ = Describe("NodeImageProvider tests", func() {
 				} else {
 					fam = &imagefamily.Ubuntu2204{}
 				}
-				expectedImages := renderExpectedSIGNodeImages(fam, nodeClass.Spec.FIPSMode, nodeClass.IsTrustedLaunchEnabled())
+				expectedImages := renderExpectedSIGNodeImages(fam, nodeClass.Spec.FIPSMode, nodeClass.IsTrustedLaunchEnabled(), imagefamily.Ubuntu2004Gen2CVMImageDefinition)
 				Expect(foundImages).To(Equal(expectedImages))
 			})
 
@@ -511,7 +586,7 @@ var _ = Describe("NodeImageProvider tests", func() {
 				} else {
 					fam = &imagefamily.Ubuntu2204{}
 				}
-				expectedImages := renderExpectedSIGNodeImages(fam, nodeClass.Spec.FIPSMode, nodeClass.IsTrustedLaunchEnabled())
+				expectedImages := renderExpectedSIGNodeImages(fam, nodeClass.Spec.FIPSMode, nodeClass.IsTrustedLaunchEnabled(), imagefamily.Ubuntu2004Gen2CVMImageDefinition)
 				Expect(foundImages).To(Equal(expectedImages))
 
 			})
@@ -620,7 +695,7 @@ var _ = Describe("NodeImageProvider tests", func() {
 					Expect(version.Minor).To(BeNumerically("<", 34))
 				}
 
-				expectedImages := renderExpectedSIGNodeImages(fam, nodeClass.Spec.FIPSMode, nodeClass.IsTrustedLaunchEnabled())
+				expectedImages := renderExpectedSIGNodeImages(fam, nodeClass.Spec.FIPSMode, nodeClass.IsTrustedLaunchEnabled(), imagefamily.Ubuntu2004Gen2CVMImageDefinition)
 				Expect(foundImages).To(Equal(expectedImages))
 			})
 
@@ -633,7 +708,7 @@ var _ = Describe("NodeImageProvider tests", func() {
 				Expect(err).ToNot(HaveOccurred())
 
 				// Should use Ubuntu2204 for K8s < 1.34
-				expectedImages := renderExpectedSIGNodeImages(&imagefamily.Ubuntu2204{}, nil, nodeClass.IsTrustedLaunchEnabled())
+				expectedImages := renderExpectedSIGNodeImages(&imagefamily.Ubuntu2204{}, nil, nodeClass.IsTrustedLaunchEnabled(), imagefamily.Ubuntu2004Gen2CVMImageDefinition)
 				Expect(foundImages).To(Equal(expectedImages))
 			})
 
@@ -660,7 +735,7 @@ var _ = Describe("NodeImageProvider tests", func() {
 				Expect(err).ToNot(HaveOccurred())
 
 				// Should default to Ubuntu2204 for K8s < 1.34
-				expectedImages := renderExpectedSIGNodeImages(&imagefamily.Ubuntu2204{}, nil, nodeClass.IsTrustedLaunchEnabled())
+				expectedImages := renderExpectedSIGNodeImages(&imagefamily.Ubuntu2204{}, nil, nodeClass.IsTrustedLaunchEnabled(), imagefamily.Ubuntu2004Gen2CVMImageDefinition)
 				Expect(foundImages).To(Equal(expectedImages))
 			})
 

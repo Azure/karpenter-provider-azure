@@ -24,8 +24,10 @@ import (
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
 	template "github.com/Azure/karpenter-provider-azure/pkg/providers/launchtemplate/parameters"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
@@ -76,7 +78,17 @@ func TestAzureContainerLinux(t *testing.T) {
 				g.Expect(image.GalleryResourceGroup).To(Equal("AKS-AzureLinux"))
 				g.Expect(image.Requirements.Get(v1.LabelArchStable).Values()).To(ConsistOf(want.architecture))
 				g.Expect(image.Requirements.Get(v1beta1.LabelSKUHyperVGeneration).Values()).To(ConsistOf(v1beta1.HyperVGenerationV2))
-				g.Expect(image.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Values()).To(ConsistOf(want.confidentialComputingType))
+				if want.confidentialComputingType == "SNP" {
+					g.Expect(image.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Values()).To(ConsistOf("SNP"))
+				} else {
+					g.Expect(image.Requirements.Has(v1beta1.LabelSKUConfidentialComputingType)).To(BeFalse())
+					// The old resolver allowed well-known labels, not the new internal discriminator.
+					legacy := scheduling.NewRequirements(
+						scheduling.NewRequirement(v1.LabelArchStable, v1.NodeSelectorOpIn, want.architecture),
+						scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, v1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
+					)
+					g.Expect(legacy.Compatible(image.Requirements, scheduling.AllowUndefinedWellKnownLabels)).To(Succeed())
+				}
 			}
 			g.Expect(family.DefaultImages(false, tc.fips, false, tc.kata)).To(BeEmpty())
 			g.Expect(family.DefaultImages(false, tc.fips, true, tc.kata)).To(BeEmpty())
@@ -90,14 +102,23 @@ func TestAzureContainerLinux(t *testing.T) {
 								scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, v1.NodeSelectorOpIn, generation),
 								scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, v1.NodeSelectorOpIn, confidentialComputingType),
 							)
-							var matches []string
+							nodeClass := &v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{Security: &v1beta1.Security{ConfidentialVM: lo.ToPtr(confidentialComputingType == "SNP")}}}
 							for _, image := range images {
-								if requirements.Compatible(image.Requirements, v1beta1.AllowUndefinedWellKnownAndRestrictedLabels) == nil {
-									matches = append(matches, image.ImageDefinition)
+								statusImage := v1beta1.NodeImage{ID: image.ImageDefinition}
+								for _, requirement := range image.Requirements.NodeSelectorRequirements() {
+									statusImage.Requirements = append(statusImage.Requirements, v1.NodeSelectorRequirement{Key: requirement.Key, Operator: requirement.Operator, Values: requirement.Values})
 								}
+								nodeClass.Status.Images = append(nodeClass.Status.Images, statusImage)
 							}
+							nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeImagesReady)
+							id, err := imagefamily.NewDefaultResolver(nil, nil, nil, nil).ResolveNodeImageFromNodeClass(nodeClass, &cloudprovider.InstanceType{Name: "test", Requirements: requirements})
 							expected := compatibleImages[[3]string{architecture, generation, confidentialComputingType}]
-							NewWithT(t).Expect(matches).To(Equal(expected))
+							if len(expected) == 0 {
+								NewWithT(t).Expect(err).To(HaveOccurred())
+							} else {
+								NewWithT(t).Expect(err).ToNot(HaveOccurred())
+								NewWithT(t).Expect(id).To(Equal(expected[0]))
+							}
 						})
 					}
 				}

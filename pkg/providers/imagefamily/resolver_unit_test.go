@@ -37,6 +37,41 @@ import (
 	template "github.com/Azure/karpenter-provider-azure/pkg/providers/launchtemplate/parameters"
 )
 
+func TestCompatibleConfidentialMachineImage(t *testing.T) {
+	for _, tc := range []struct {
+		name, family, kubernetesVersion, image string
+		fips, trustedLaunch, want              bool
+	}{
+		{"Ubuntu 20.04 old version", v1beta1.UbuntuImageFamily, "1.33.0", "AKSUbuntu-2004gen2CVMcontainerd-202410.09.0", false, false, true},
+		{"Ubuntu 24.04", v1beta1.UbuntuImageFamily, "1.34.0", "AKSUbuntu-2404gen2CVMcontainerd-202410.09.0", false, false, true},
+		{"explicit Ubuntu 24.04", v1beta1.Ubuntu2404ImageFamily, "1.33.0", "AKSUbuntu-2404gen2CVMcontainerd-202410.09.0", false, false, true},
+		{"wrong Ubuntu definition", v1beta1.UbuntuImageFamily, "1.34.0", "AKSUbuntu-2004gen2CVMcontainerd-202410.09.0", false, false, false},
+		{"ACL", v1beta1.AzureContainerLinuxImageFamily, "1.36.0", "AKSAzureLinux-aclgen2CVM-202410.09.0", false, true, true},
+		{"ACL FIPS", v1beta1.AzureContainerLinuxImageFamily, "1.36.0", "AKSAzureLinux-aclgen2fipsCVM-202410.09.0", true, true, true},
+		{"ACL wrong FIPS definition", v1beta1.AzureContainerLinuxImageFamily, "1.36.0", "AKSAzureLinux-aclgen2CVM-202410.09.0", true, true, false},
+		{"ordinary image", v1beta1.AzureContainerLinuxImageFamily, "1.36.0", "AKSAzureLinux-aclgen2TL-202410.09.0", false, true, false},
+		{"wrong gallery", v1beta1.AzureContainerLinuxImageFamily, "1.36.0", "AKSUbuntu-aclgen2CVM-202410.09.0", false, true, false},
+		{"missing version", v1beta1.AzureContainerLinuxImageFamily, "1.36.0", "AKSAzureLinux-aclgen2CVM-", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			nodeClass := &v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{
+				ImageFamily: lo.ToPtr(tc.family), FIPSMode: lo.ToPtr(v1beta1.FIPSModeDisabled),
+				Security: &v1beta1.Security{ConfidentialVM: lo.ToPtr(true), TrustedLaunch: &v1beta1.TrustedLaunch{SecureBoot: lo.ToPtr(tc.trustedLaunch), VTPM: lo.ToPtr(tc.trustedLaunch)}},
+			}}
+			if tc.fips {
+				nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSModeFIPS)
+			}
+			instanceType := &cloudprovider.InstanceType{Requirements: scheduling.NewRequirements(
+				scheduling.NewRequirement(corev1.LabelArchStable, corev1.NodeSelectorOpIn, "amd64"),
+				scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, corev1.NodeSelectorOpIn, "2"),
+				scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, "SNP"),
+			)}
+			g.Expect(IsCompatibleConfidentialMachineImage(nodeClass, instanceType, tc.kubernetesVersion, tc.image)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestDefaultUbuntuTrustedLaunch(t *testing.T) {
 	families := map[string]struct {
 		value *string
@@ -182,72 +217,134 @@ func TestResolveFIPS1403Encryption(t *testing.T) {
 	}
 }
 
-func TestResolveAzureContainerLinuxPersistedImages(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		instanceType string
-		imageType    *corev1.NodeSelectorRequirement
-		addCVM       bool
-		want         string
-	}{
-		{name: "legacy TL rejects SNP", instanceType: "SNP"},
-		{name: "legacy TL still supports ordinary instances", instanceType: "None", want: "legacy-tl"},
-		{name: "legacy TL still supports instances without discriminator", want: "legacy-tl"},
-		{name: "SNP skips legacy TL for explicit CVM", instanceType: "SNP", addCVM: true, want: "cvm"},
-		{name: "explicit TL rejects SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn, Values: []string{"None"}}},
-		{name: "Exists does not explicitly require SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpExists}},
-		{name: "NotIn does not explicitly require SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpNotIn, Values: []string{"None"}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			legacyRequirements := []corev1.NodeSelectorRequirement{
-				{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{karpv1.ArchitectureAmd64}},
-				{Key: v1beta1.LabelSKUHyperVGeneration, Operator: corev1.NodeSelectorOpIn, Values: []string{v1beta1.HyperVGenerationV2}},
-			}
-			instanceType := &cloudprovider.InstanceType{
-				Name:         "test-instance",
-				Requirements: scheduling.NewNodeSelectorRequirements(legacyRequirements...),
-			}
-			if tc.instanceType != "" {
-				instanceType.Requirements.Add(scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, tc.instanceType))
-			}
-			nodeClass := &v1beta1.AKSNodeClass{
-				Spec: v1beta1.AKSNodeClassSpec{ImageFamily: lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)},
-				Status: v1beta1.AKSNodeClassStatus{Images: []v1beta1.NodeImage{{
-					ID: "legacy-tl", Requirements: legacyRequirements,
-				}}},
-			}
-			if tc.imageType != nil {
-				tc.imageType.Key = v1beta1.LabelSKUConfidentialComputingType
-				nodeClass.Status.Images[0].Requirements = append(nodeClass.Status.Images[0].Requirements, *tc.imageType)
-			}
-			nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(tc.instanceType == "SNP")}
-			if tc.addCVM {
-				nodeClass.Status.Images = append(nodeClass.Status.Images, v1beta1.NodeImage{
-					ID: "cvm",
-					Requirements: append(legacyRequirements, corev1.NodeSelectorRequirement{
-						Key: v1beta1.LabelSKUConfidentialComputingType, Operator: corev1.NodeSelectorOpIn, Values: []string{"SNP"},
-					}),
+func TestResolvePersistedImages(t *testing.T) {
+	for _, family := range []string{v1beta1.AzureContainerLinuxImageFamily, v1beta1.UbuntuImageFamily, v1beta1.Ubuntu2204ImageFamily, v1beta1.Ubuntu2404ImageFamily, ""} {
+		t.Run(family, func(t *testing.T) {
+			for _, tc := range []struct {
+				name         string
+				instanceType string
+				imageType    *corev1.NodeSelectorRequirement
+				addCVM       bool
+				emptyID      bool
+				duplicate    bool
+				want         string
+			}{
+				{name: "legacy TL rejects SNP", instanceType: "SNP"},
+				{name: "legacy TL still supports ordinary instances", instanceType: "None", want: "legacy-tl"},
+				{name: "legacy TL still supports instances without discriminator", want: "legacy-tl"},
+				{name: "SNP skips legacy TL for explicit CVM", instanceType: "SNP", addCVM: true, want: "cvm"},
+				{name: "explicit TL rejects SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn, Values: []string{"None"}}},
+				{name: "Exists does not explicitly require SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpExists}},
+				{name: "NotIn does not explicitly require SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpNotIn, Values: []string{"None"}}},
+				{name: "mixed types reject SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn, Values: []string{"None", "SNP"}}},
+				{name: "empty values reject SNP", instanceType: "SNP", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn}},
+				{name: "empty CVM ID rejects SNP", instanceType: "SNP", emptyID: true, imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn, Values: []string{"SNP"}}},
+				{name: "duplicate discriminator rejects SNP", instanceType: "SNP", duplicate: true, imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn, Values: []string{"SNP"}}},
+				{name: "CVM rejects ordinary instances", instanceType: "None", imageType: &corev1.NodeSelectorRequirement{Operator: corev1.NodeSelectorOpIn, Values: []string{"SNP"}}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					g := NewWithT(t)
+					legacyRequirements := []corev1.NodeSelectorRequirement{
+						{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{karpv1.ArchitectureAmd64}},
+						{Key: v1beta1.LabelSKUHyperVGeneration, Operator: corev1.NodeSelectorOpIn, Values: []string{v1beta1.HyperVGenerationV2}},
+					}
+					instanceType := &cloudprovider.InstanceType{
+						Name:         "test-instance",
+						Requirements: scheduling.NewNodeSelectorRequirements(legacyRequirements...),
+					}
+					if tc.instanceType != "" {
+						instanceType.Requirements.Add(scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, tc.instanceType))
+					}
+					nodeClass := &v1beta1.AKSNodeClass{
+						Spec: v1beta1.AKSNodeClassSpec{ImageFamily: lo.ToPtr(family)},
+						Status: v1beta1.AKSNodeClassStatus{Images: []v1beta1.NodeImage{{
+							ID: "legacy-tl", Requirements: legacyRequirements,
+						}}},
+					}
+					if tc.imageType != nil {
+						tc.imageType.Key = v1beta1.LabelSKUConfidentialComputingType
+						nodeClass.Status.Images[0].Requirements = append(nodeClass.Status.Images[0].Requirements, *tc.imageType)
+					}
+					if tc.emptyID {
+						nodeClass.Status.Images[0].ID = ""
+					}
+					if tc.duplicate {
+						nodeClass.Status.Images[0].Requirements = append(nodeClass.Status.Images[0].Requirements, *tc.imageType)
+					}
+					nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(tc.instanceType == "SNP")}
+					if tc.addCVM {
+						nodeClass.Status.Images = append(nodeClass.Status.Images, v1beta1.NodeImage{
+							ID: "cvm",
+							Requirements: append(legacyRequirements, corev1.NodeSelectorRequirement{
+								Key: v1beta1.LabelSKUConfidentialComputingType, Operator: corev1.NodeSelectorOpIn, Values: []string{"SNP"},
+							}),
+						})
+					}
+					nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeImagesReady)
+					imageID, err := NewDefaultResolver(nil, nil, nil, nil).ResolveNodeImageFromNodeClass(nodeClass, instanceType)
+					if tc.want == "" {
+						g.Expect(err).To(MatchError(ContainSubstring("no compatible images found")))
+					} else {
+						g.Expect(err).ToNot(HaveOccurred())
+					}
+					g.Expect(imageID).To(Equal(tc.want))
+					// Even a full or persisted image inventory must not override current policy.
+					for _, enabled := range []*bool{nil, lo.ToPtr(false), lo.ToPtr(true)} {
+						if lo.FromPtr(enabled) == (tc.instanceType == "SNP") {
+							continue
+						}
+						nodeClass.Spec.Security.ConfidentialVM = enabled
+						_, err = NewDefaultResolver(nil, nil, nil, nil).ResolveNodeImageFromNodeClass(nodeClass, instanceType)
+						g.Expect(err).To(MatchError(ContainSubstring("does not match security.confidentialVM")))
+					}
 				})
 			}
-			nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeImagesReady)
-			imageID, err := NewDefaultResolver(nil, nil, nil, nil).ResolveNodeImageFromNodeClass(nodeClass, instanceType)
-			if tc.want == "" {
-				g.Expect(err).To(MatchError(ContainSubstring("no compatible images found")))
-			} else {
-				g.Expect(err).ToNot(HaveOccurred())
+		})
+	}
+}
+
+func TestUbuntuCVMImageComposition(t *testing.T) {
+	for _, tc := range []struct {
+		family                      *string
+		version, definition, distro string
+	}{
+		{nil, "1.33.9", Ubuntu2004Gen2CVMImageDefinition, "aks-ubuntu-containerd-20.04-cvm-gen2"},
+		{nil, "1.34.0", Ubuntu2404Gen2CVMImageDefinition, "aks-ubuntu-containerd-24.04-cvm-gen2"},
+		{lo.ToPtr(v1beta1.UbuntuImageFamily), "1.33.9", Ubuntu2004Gen2CVMImageDefinition, "aks-ubuntu-containerd-20.04-cvm-gen2"},
+		{lo.ToPtr(v1beta1.UbuntuImageFamily), "1.34.0", Ubuntu2404Gen2CVMImageDefinition, "aks-ubuntu-containerd-24.04-cvm-gen2"},
+		{lo.ToPtr(v1beta1.Ubuntu2404ImageFamily), "1.33.9", Ubuntu2404Gen2CVMImageDefinition, "aks-ubuntu-containerd-24.04-cvm-gen2"},
+		{lo.ToPtr(v1beta1.Ubuntu2404ImageFamily), "1.34.0", Ubuntu2404Gen2CVMImageDefinition, "aks-ubuntu-containerd-24.04-cvm-gen2"},
+	} {
+		t.Run(lo.FromPtr(tc.family)+"/"+tc.version, func(t *testing.T) {
+			g := NewWithT(t)
+			ordinary := GetImageFamily(tc.family, nil, false, tc.version, nil).DefaultImages(true, nil, false, false)
+			images := getSupportedImages(tc.family, nil, tc.version, true, false, false)
+			g.Expect(images).To(HaveLen(len(ordinary) + 1))
+			g.Expect(images[:len(ordinary)]).To(Equal(ordinary))
+			cvm := images[len(ordinary)]
+			g.Expect(cvm.ImageDefinition).To(Equal(tc.definition))
+			g.Expect(cvm.Distro).To(Equal(tc.distro))
+			g.Expect(cvm.PublicGalleryURL).To(BeEmpty())
+			g.Expect(cvm.Requirements.Get(corev1.LabelArchStable).Values()).To(ConsistOf(karpv1.ArchitectureAmd64))
+			g.Expect(cvm.Requirements.Get(v1beta1.LabelSKUHyperVGeneration).Values()).To(ConsistOf(v1beta1.HyperVGenerationV2))
+			g.Expect(cvm.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType).Values()).To(ConsistOf("SNP"))
+			for _, image := range ordinary {
+				g.Expect(image.Requirements.Has(v1beta1.LabelSKUConfidentialComputingType)).To(BeFalse())
 			}
-			g.Expect(imageID).To(Equal(tc.want))
-			// Even a full or persisted image inventory must not override current policy.
-			for _, enabled := range []*bool{nil, lo.ToPtr(false), lo.ToPtr(true)} {
-				if lo.FromPtr(enabled) == (tc.instanceType == "SNP") {
-					continue
-				}
-				nodeClass.Spec.Security.ConfidentialVM = enabled
-				_, err = NewDefaultResolver(nil, nil, nil, nil).ResolveNodeImageFromNodeClass(nodeClass, instanceType)
-				g.Expect(err).To(MatchError(ContainSubstring("does not match security.confidentialVM")))
+			for _, settings := range []struct {
+				sig, tl, kata bool
+				fips          *v1beta1.FIPSMode
+			}{
+				{false, false, false, nil}, {true, true, false, nil}, {true, false, true, nil}, {true, false, false, lo.ToPtr(v1beta1.FIPSModeFIPS)},
+			} {
+				images := getSupportedImages(tc.family, settings.fips, tc.version, settings.sig, settings.tl, settings.kata)
+				g.Expect(images).To(Equal(GetImageFamily(tc.family, settings.fips, settings.tl, tc.version, nil).DefaultImages(settings.sig, settings.fips, settings.tl, settings.kata)))
 			}
 		})
+	}
+	for _, family := range []string{v1beta1.Ubuntu2204ImageFamily, v1beta1.AzureLinuxImageFamily, v1beta1.Windows2022ImageFamily, v1beta1.Windows2025ImageFamily} {
+		g := NewWithT(t)
+		g.Expect(getSupportedImages(&family, nil, "1.34.0", true, false, false)).To(Equal(GetImageFamily(&family, nil, false, "1.34.0", nil).DefaultImages(true, nil, false, false)))
 	}
 }
 

@@ -154,7 +154,9 @@ var (
 	LabelPlacementScope = Group + "/placement-scope" // "zonal" or "regional"
 
 	// Internal/restricted labels
-	LabelSKUHyperVGeneration          = Group + "/sku-hyperv-generation"           // sku.HyperVGenerations
+	LabelSKUHyperVGeneration = Group + "/sku-hyperv-generation" // sku.HyperVGenerations
+	// Internal image/SKU compatibility discriminator, not attestation or a user-facing
+	// selector. Users request confidential launches with spec.security.confidentialVM.
 	LabelSKUConfidentialComputingType = Group + "/sku-confidential-computing-type" // sku.ConfidentialComputingType
 
 	// AKS labels

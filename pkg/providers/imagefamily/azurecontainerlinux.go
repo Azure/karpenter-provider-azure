@@ -30,6 +30,7 @@ import (
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/customscriptsbootstrap"
 	types "github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/types"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/launchtemplate/parameters"
+	"github.com/Azure/skewer"
 	"github.com/samber/lo"
 )
 
@@ -60,28 +61,31 @@ func (a AzureContainerLinux) DefaultImages(useSIG bool, fipsMode *v1beta1.FIPSMo
 		return []types.DefaultImageOutput{
 			azureContainerLinuxImage(AzureContainerLinuxGen2FIPSImageDefinition, "aks-acl-gen2-fips-tl", karpv1.ArchitectureAmd64, "None"),
 			azureContainerLinuxImage(AzureContainerLinuxGen2ArmFIPSImageDefinition, "aks-acl-arm64-gen2-fips-tl", karpv1.ArchitectureArm64, "None"),
-			azureContainerLinuxImage(AzureContainerLinuxGen2FIPSCVMImageDefinition, "aks-acl-cvm-gen2-fips", karpv1.ArchitectureAmd64, "SNP"),
+			azureContainerLinuxImage(AzureContainerLinuxGen2FIPSCVMImageDefinition, "aks-acl-cvm-gen2-fips", karpv1.ArchitectureAmd64, skewer.ConfidentialComputingTypeSNP),
 		}
 	}
 	return []types.DefaultImageOutput{
 		azureContainerLinuxImage(AzureContainerLinuxGen2ImageDefinition, "aks-acl-gen2-tl", karpv1.ArchitectureAmd64, "None"),
 		azureContainerLinuxImage(AzureContainerLinuxGen2ArmImageDefinition, "aks-acl-arm64-gen2-tl", karpv1.ArchitectureArm64, "None"),
-		azureContainerLinuxImage(AzureContainerLinuxGen2CVMImageDefinition, "aks-acl-cvm-gen2", karpv1.ArchitectureAmd64, "SNP"),
+		azureContainerLinuxImage(AzureContainerLinuxGen2CVMImageDefinition, "aks-acl-cvm-gen2", karpv1.ArchitectureAmd64, skewer.ConfidentialComputingTypeSNP),
 	}
 }
 
 func azureContainerLinuxImage(imageDefinition, distro, architecture, confidentialComputingType string) types.DefaultImageOutput {
+	requirements := scheduling.NewRequirements(
+		scheduling.NewRequirement(v1.LabelArchStable, v1.NodeSelectorOpIn, architecture),
+		scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, v1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
+	)
+	// Ordinary images omit the discriminator so persisted status also works after rollback.
+	if confidentialComputingType == skewer.ConfidentialComputingTypeSNP {
+		requirements.Add(scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, v1.NodeSelectorOpIn, skewer.ConfidentialComputingTypeSNP))
+	}
 	return types.DefaultImageOutput{
 		GalleryResourceGroup: AKSAzureLinuxResourceGroup,
 		GalleryName:          AKSAzureLinuxGalleryName,
 		ImageDefinition:      imageDefinition,
-		Requirements: scheduling.NewRequirements(
-			scheduling.NewRequirement(v1.LabelArchStable, v1.NodeSelectorOpIn, architecture),
-			scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, v1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
-			// Keep both security types in image inventory; launch policy is applied separately.
-			scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, v1.NodeSelectorOpIn, confidentialComputingType),
-		),
-		Distro: distro,
+		Requirements:         requirements,
+		Distro:               distro,
 	}
 }
 

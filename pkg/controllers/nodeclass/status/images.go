@@ -191,7 +191,7 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 		goalImages = overrideAnyGoalStateVersionsWithExisting(nodeClass, goalImages)
 	}
 
-	if len(goalImages) == 0 {
+	if len(goalImages) == 0 && !nodeClass.IsConfidentialVMEnabled() {
 		nodeClass.Status.Images = nil
 		nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeImagesReady, "ImagesNotFound", "ImageSelectors did not match any Images")
 		logger.Info("no available node images")
@@ -208,6 +208,13 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 	}
 	nodeClass.Status.ObservedVersions.LatestImageVersion = &latestImageVersion
 
+	if nodeClass.IsConfidentialVMEnabled() && !lo.ContainsBy(goalImages, func(image v1beta1.NodeImage) bool {
+		return image.IsConfidentialVMImage()
+	}) {
+		nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeImagesReady, "ConfidentialVMImageNotFound", "No compatible confidential VM image was found")
+		return reconcile.Result{RequeueAfter: requeueTime}, nil
+	}
+
 	// Set the ImagesReady condition based on whether the image version is pinned or not.
 	if reqImgVer != "" {
 		nodeClass.StatusConditions().SetTrueWithReason(v1beta1.ConditionTypeImagesReady, nodeImageVersionPinnedReason, "Node image version is pinned")
@@ -221,7 +228,10 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 // Handles case 2: This is indirectly handling k8s version image bump, since k8s version sets this status to false
 // Handles case 3: Note: like k8s we would also indirectly handle node features that required an image version bump, but none required atm.
 func imageVersionsUnready(nodeClass *v1beta1.AKSNodeClass) bool {
-	return !nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).IsTrue()
+	condition := nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady)
+	// Missing SNP images must not upgrade the retained ordinary inventory outside maintenance,
+	// including on retries and when SNP images become available again.
+	return !condition.IsTrue() && (condition.Reason != "ConfidentialVMImageNotFound" || len(nodeClass.Status.Images) == 0)
 }
 
 // Handles case 4: check if the maintenance window is open

@@ -18,6 +18,7 @@ package cloudprovider
 
 import (
 	"fmt"
+	"strings"
 
 	. "github.com/Azure/karpenter-provider-azure/pkg/test/expectations"
 	"github.com/blang/semver/v4"
@@ -26,6 +27,7 @@ import (
 	"github.com/samber/lo"
 	v1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -134,6 +136,268 @@ var _ = Describe("CloudProvider", func() {
 		// Mostly ported from VM test: "ImageReference" and "ImageProvider + Image Family"
 		// Note: AKS Machine API does not support Community Image Gallery (CIG)
 		Context("Create - ImageReference and ImageProvider + Image Family", func() {
+			for _, provisionMode := range []string{consts.ProvisionModeAKSMachineAPI, consts.ProvisionModeAKSMachineAPIHeaderBatch} {
+				Context("Ubuntu CVM - "+provisionMode, func() {
+					BeforeEach(func() {
+						testOptions.ProvisionMode = provisionMode
+						azureEnv.Reset(ctx)
+						azureEnv = test.NewEnvironment(ctx, env)
+						cloudProvider = New(azureEnv.InstanceTypesProvider, azureEnv.VMInstanceProvider, azureEnv.AKSMachineProvider, recorder, env.Client, azureEnv.ImageProvider, azureEnv.InstanceTypeStore, coreoptions.FromContext(ctx).LegacyNodeRepair)
+						cluster = state.NewCluster(fakeClock, env.Client, cloudProvider)
+						coreProvisioner = provisioning.NewProvisioner(env.Client, recorder, cloudProvider, cluster, fakeClock, deviceallocation.NewController(env.Client), virtualpods.NewVirtualPodCache(env.Client))
+						statusController = status.NewController(env.Client, azureEnv.SubscriptionID, fake.Region, azureEnv.KubernetesVersionProvider, azureEnv.ImageProvider, env.KubernetesInterface, env.KubernetesInterface, azureEnv.DynamicInterface, azureEnv.SubnetsAPI, azureEnv.DiskEncryptionSetsAPI, testOptions.ParsedDiskEncryptionSetID, testOptions.NetworkPolicy, testOptions.NetworkPlugin,
+							azureEnv.CapacityReservationGroupsAPI, azureEnv.CapacityReservationsAPI, azureEnv.InstanceTypesProvider, azureEnv.UnavailableOfferingsCache, testOptions.SystemNamespace)
+						// Pin the feed to exercise both sides of the 1.34 boundary independently of envtest.
+						versions, err := azureEnv.NodeImageVersionsAPI.List(ctx, fake.Region)
+						Expect(err).ToNot(HaveOccurred())
+						azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = append([]*armcontainerservice.NodeImageVersion{
+							{OS: lo.ToPtr("AKSUbuntu"), SKU: lo.ToPtr("2004gen2CVMcontainerd"), Version: lo.ToPtr("202608.26.0")},
+							{OS: lo.ToPtr("AKSUbuntu"), SKU: lo.ToPtr("2404gen2CVMcontainerd"), Version: lo.ToPtr("202608.26.0")},
+							{OS: lo.ToPtr("AKSUbuntu"), SKU: lo.ToPtr("2204gen2containerd"), Version: lo.ToPtr("202608.26.0")},
+							{OS: lo.ToPtr("AKSUbuntu"), SKU: lo.ToPtr("2404gen2containerd"), Version: lo.ToPtr("202608.26.0")},
+						}, versions...)
+						for _, fixture := range []struct{ name, size, gpus string }{
+							{"Standard_UbuntuSNP", "DC4as_v5", "0"},
+							{"Standard_NCC40ads_H100_v5", "NCC40ads_H100_v5", "1"},
+						} {
+							azureEnv.SKUsAPI.AdditionalSKUs = append(azureEnv.SKUsAPI.AdditionalSKUs, compute.ResourceSku{
+								Name: lo.ToPtr(fixture.name), Size: lo.ToPtr(fixture.size),
+								Family: lo.ToPtr("standardUbuntuCVMTestFamily"), ResourceType: lo.ToPtr("virtualMachines"),
+								Locations: &[]string{fake.Region},
+								Capabilities: &[]compute.ResourceSkuCapabilities{
+									{Name: lo.ToPtr("vCPUs"), Value: lo.ToPtr("4")},
+									{Name: lo.ToPtr("MemoryGB"), Value: lo.ToPtr("16")},
+									{Name: lo.ToPtr("GPUs"), Value: lo.ToPtr(fixture.gpus)},
+									{Name: lo.ToPtr("CpuArchitectureType"), Value: lo.ToPtr("x64")},
+									{Name: lo.ToPtr("HyperVGenerations"), Value: lo.ToPtr("V2")},
+									{Name: lo.ToPtr("TrustedLaunchDisabled"), Value: lo.ToPtr("False")},
+									{Name: lo.ToPtr("ConfidentialComputingType"), Value: lo.ToPtr("SNP")},
+								},
+							})
+						}
+						Expect(azureEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
+						nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.UbuntuImageFamily)
+						nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(true)}
+					})
+
+					prepareNodeClass := func(kubernetesVersion string) {
+						ExpectApplied(ctx, env.Client, nodeClass, nodePool)
+						ExpectObjectReconciled(ctx, env.Client, statusController, nodeClass)
+						nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+						nodeClass.Status.KubernetesVersion = lo.ToPtr(kubernetesVersion)
+						nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeKubernetesVersionReady)
+						nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeImagesReady, "ImagesReconciling", "refreshing images for the test node version")
+						_, err := status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, testOptions.SystemNamespace).Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(env.Client.Status().Update(ctx, nodeClass)).To(Succeed())
+					}
+
+					DescribeTable("should provision the exact Ubuntu image and wire OS SKU from pending pod pressure",
+						func(family, kubernetesVersion, instanceType, definition string, osSKU armcontainerservice.OSSKU) {
+							nodeClass.Spec.ImageFamily = lo.ToPtr(family)
+							gpu := instanceType == "Standard_NCC40ads_H100_v5"
+							confidential := instanceType != "Standard_D2_v5"
+							nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(confidential)
+							if gpu {
+								nodeClass.Spec.GPU = &v1beta1.GPU{Mode: lo.ToPtr(v1beta1.GPUModeNone)}
+							}
+							prepareNodeClass(kubernetesVersion)
+							// Driver None installs no device plugin, so target the SKU without requesting a GPU resource.
+							pod := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: map[string]string{v1.LabelInstanceTypeStable: instanceType}})
+							ExpectProvisionedAndWaitForPromises(ctx, env.Client, cluster, cloudProvider, coreProvisioner, azureEnv, pod)
+							ExpectScheduled(ctx, env.Client, pod)
+							Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(Equal(1))
+							Expect(azureEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+							machine := azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Pop().AKSMachine
+							Expect(machine.Properties.NodeImageVersion).To(Equal(lo.ToPtr("AKSUbuntu-" + definition + "-202608.26.0")))
+							Expect(machine.Properties.Hardware.VMSize).To(Equal(lo.ToPtr(instanceType)))
+							Expect(machine.Properties.OperatingSystem.OSSKU).To(Equal(lo.ToPtr(osSKU)))
+							Expect(machine.Properties.OperatingSystem.EnableFIPS).To(Equal(lo.ToPtr(false)))
+							// The RP configures actual CVM UEFI; the Ubuntu request must not enable Trusted Launch.
+							Expect(lo.FromPtr(machine.Properties.Security.EnableSecureBoot)).To(BeFalse())
+							Expect(lo.FromPtr(machine.Properties.Security.EnableVTPM)).To(BeFalse())
+							Expect(machine.Properties.Kubernetes.OrchestratorVersion).To(Equal(lo.ToPtr(kubernetesVersion)))
+							Expect(machine.Properties.Kubernetes.WorkloadRuntime).To(BeNil())
+							if gpu {
+								Expect(machine.Properties.Hardware.GpuProfile).ToNot(BeNil())
+								Expect(machine.Properties.Hardware.GpuProfile.Driver).To(Equal(lo.ToPtr(armcontainerservice.GPUDriverNone)))
+								Expect(machine.Properties.Hardware.GpuProfile.Nvidia).To(BeNil())
+							} else {
+								Expect(machine.Properties.Hardware.GpuProfile).To(BeNil())
+							}
+							if !confidential {
+								return
+							}
+
+							runningClaims, err := cloudProvider.List(ctx)
+							Expect(err).ToNot(HaveOccurred())
+							Expect(runningClaims).To(HaveLen(1))
+							runningClaim := runningClaims[0]
+							instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+							Expect(err).ToNot(HaveOccurred())
+							retryClaim := coretest.NodeClaim(karpv1.NodeClaim{
+								ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{karpv1.NodePoolLabelKey: nodePool.Name}},
+								Spec: karpv1.NodeClaimSpec{
+									NodeClassRef: nodeClaim.Spec.NodeClassRef,
+									Requirements: []karpv1.NodeSelectorRequirementWithMinValues{{Key: v1.LabelInstanceTypeStable, Operator: v1.NodeSelectorOpIn, Values: []string{instanceType, "Standard_D2_v5"}}},
+								},
+							})
+							ExpectApplied(ctx, env.Client, retryClaim)
+							promise, err := azureEnv.AKSMachineProvider.BeginCreate(ctx, nodeClass, retryClaim, lo.Filter(instanceTypes, func(it *corecloudprovider.InstanceType, _ int) bool { return it.Name == instanceType }))
+							Expect(err).ToNot(HaveOccurred())
+							Expect(promise.Wait()).To(Succeed())
+							Expect(ExpectExists(ctx, env.Client, retryClaim).StatusConditions().Get(karpv1.ConditionTypeLaunched).IsUnknown()).To(BeTrue())
+							createCalls := azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()
+							for _, unavailable := range []string{"opted out", "images false", "images stale", "CVM images missing"} {
+								By("retaining existing Ubuntu CVMs with " + unavailable)
+								nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+								versions := azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions
+								switch unavailable {
+								case "opted out":
+									nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(false)
+									prepareNodeClass(kubernetesVersion)
+								case "images false":
+									nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeImagesReady, "ImagesReconciling", "refreshing CVM images")
+								case "images stale":
+									for i := range nodeClass.Status.Conditions {
+										if nodeClass.Status.Conditions[i].Type == v1beta1.ConditionTypeImagesReady {
+											nodeClass.Status.Conditions[i].ObservedGeneration--
+										}
+									}
+								case "CVM images missing":
+									azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = lo.Filter(versions, func(image *armcontainerservice.NodeImageVersion, _ int) bool {
+										return !strings.Contains(lo.FromPtr(image.SKU), "CVM")
+									})
+									azureEnv.NodeImagesCache.Flush()
+									_, err := status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, testOptions.SystemNamespace).Reconcile(ctx, nodeClass)
+									Expect(err).ToNot(HaveOccurred())
+									Expect(nodeClass.Status.Images).ToNot(BeEmpty())
+									Expect(lo.ContainsBy(nodeClass.Status.Images, func(image v1beta1.NodeImage) bool { return image.IsConfidentialVMImage() })).To(BeFalse())
+									Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).IsFalse()).To(BeTrue())
+									Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("ConfidentialVMImageNotFound"))
+								}
+								Expect(env.Client.Status().Update(ctx, nodeClass)).To(Succeed())
+								instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+								Expect(err).ToNot(HaveOccurred())
+								snpType, found := lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool { return it.Name == instanceType })
+								Expect(found).To(BeTrue())
+								Expect(snpType.Offerings.Available()).To(BeEmpty())
+								Expect(snpType.Offerings.HasCompatible(scheduling.NewLabelRequirements(runningClaim.Labels))).To(BeTrue())
+								listed, err := cloudProvider.List(ctx)
+								Expect(err).ToNot(HaveOccurred())
+								Expect(listed).To(HaveLen(2))
+								got, err := cloudProvider.Get(ctx, runningClaim.Status.ProviderID)
+								Expect(err).ToNot(HaveOccurred())
+								actualClaims := append(listed, got)
+								if unavailable == "opted out" || unavailable == "CVM images missing" {
+									adopted, err := CreateAndWaitForPromises(ctx, cloudProvider, azureEnv, retryClaim)
+									Expect(err).ToNot(HaveOccurred())
+									Expect(adopted.Status.ProviderID).To(Equal(utils.VMResourceIDToProviderID(ctx, promise.VMResourceID)))
+									actualClaims = append(actualClaims, adopted)
+								}
+								for _, actual := range actualClaims {
+									Expect(actual.Labels).To(Equal(runningClaim.Labels))
+									Expect(actual.Status.Capacity).To(Equal(runningClaim.Status.Capacity))
+									Expect(actual.Status.Allocatable).To(Equal(runningClaim.Status.Allocatable))
+									Expect(actual.Status.ImageID).To(Equal(runningClaim.Status.ImageID))
+								}
+								newClaim := coretest.NodeClaim(karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: retryClaim.Labels}, Spec: *retryClaim.Spec.DeepCopy()})
+								newClaim.Spec.Requirements[0].Values = []string{instanceType}
+								_, err = cloudProvider.Create(ctx, newClaim)
+								Expect(err).To(HaveOccurred())
+								switch unavailable {
+								case "opted out":
+									Expect(corecloudprovider.IsInsufficientCapacityError(err)).To(BeTrue())
+								case "CVM images missing":
+									Expect(corecloudprovider.IsNodeClassNotReadyError(err)).To(BeTrue())
+								}
+								Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(Equal(createCalls))
+								azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = versions
+								azureEnv.NodeImagesCache.Flush()
+								nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(true)
+								prepareNodeClass(kubernetesVersion)
+								instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
+								Expect(err).ToNot(HaveOccurred())
+								snpType, found = lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool { return it.Name == instanceType })
+								Expect(found).To(BeTrue())
+								Expect(snpType.Offerings.Available()).ToNot(BeEmpty())
+							}
+						},
+						Entry("generic Ubuntu CPU CVM 20.04", v1beta1.UbuntuImageFamily, "1.33.0", "Standard_UbuntuSNP", "2004gen2CVMcontainerd", armcontainerservice.OSSKUUbuntu),
+						Entry("generic Ubuntu CPU CVM 24.04 at 1.34", v1beta1.UbuntuImageFamily, "1.34.0", "Standard_UbuntuSNP", "2404gen2CVMcontainerd", armcontainerservice.OSSKUUbuntu2404),
+						Entry("explicit Ubuntu2404 CPU CVM before 1.34", v1beta1.Ubuntu2404ImageFamily, "1.33.0", "Standard_UbuntuSNP", "2404gen2CVMcontainerd", armcontainerservice.OSSKUUbuntu2404),
+						Entry("generic Ubuntu GPU CVM 20.04 driver None", v1beta1.UbuntuImageFamily, "1.33.0", "Standard_NCC40ads_H100_v5", "2004gen2CVMcontainerd", armcontainerservice.OSSKUUbuntu),
+						Entry("generic Ubuntu GPU CVM 24.04 driver None", v1beta1.UbuntuImageFamily, "1.34.0", "Standard_NCC40ads_H100_v5", "2404gen2CVMcontainerd", armcontainerservice.OSSKUUbuntu2404),
+						Entry("explicit Ubuntu2404 GPU CVM driver None", v1beta1.Ubuntu2404ImageFamily, "1.33.0", "Standard_NCC40ads_H100_v5", "2404gen2CVMcontainerd", armcontainerservice.OSSKUUbuntu2404),
+						Entry("ordinary generic Ubuntu remains 22.04 before 1.34", v1beta1.UbuntuImageFamily, "1.33.0", "Standard_D2_v5", "2204gen2containerd", armcontainerservice.OSSKUUbuntu2204),
+						Entry("ordinary generic Ubuntu becomes 24.04 at 1.34", v1beta1.UbuntuImageFamily, "1.34.0", "Standard_D2_v5", "2404gen2containerd", armcontainerservice.OSSKUUbuntu2404),
+						Entry("ordinary explicit Ubuntu2204 remains 22.04", v1beta1.Ubuntu2204ImageFamily, "1.34.0", "Standard_D2_v5", "2204gen2containerd", armcontainerservice.OSSKUUbuntu2204),
+					)
+
+					DescribeTable("should reject invalid Ubuntu CVM specifications at admission", func(configuration string) {
+						message := "Ubuntu confidentialVM does not support FIPS or TrustedLaunch"
+						switch configuration {
+						case "Ubuntu2204":
+							nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.Ubuntu2204ImageFamily)
+							message = "security.confidentialVM is only supported for AzureContainerLinux, Ubuntu, and Ubuntu2404"
+						case "FIPS":
+							nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSModeFIPS)
+						case "TrustedLaunch":
+							nodeClass.Spec.Security.TrustedLaunch = &v1beta1.TrustedLaunch{SecureBoot: lo.ToPtr(true), VTPM: lo.ToPtr(true)}
+						case "Kata":
+							nodeClass.Spec.WorkloadRuntime = lo.ToPtr(v1beta1.WorkloadRuntimeKataVMIsolation)
+							message = "workloadRuntime KataVmIsolation requires imageFamily AzureLinux"
+						}
+						invalid := nodeClass.DeepCopy()
+						invalid.ResourceVersion = ""
+						invalid.Name += "-invalid"
+						err := env.Client.Create(ctx, invalid)
+						Expect(apierrors.IsInvalid(err)).To(BeTrue())
+						Expect(err).To(MatchError(ContainSubstring(message)))
+						current := ExpectExists(ctx, env.Client, nodeClass)
+						current.Spec = nodeClass.Spec
+						err = env.Client.Update(ctx, current)
+						Expect(apierrors.IsInvalid(err)).To(BeTrue())
+						Expect(err).To(MatchError(ContainSubstring(message)))
+						Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+						Expect(azureEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+					},
+						Entry("explicit Ubuntu2204", "Ubuntu2204"),
+						Entry("FIPS", "FIPS"),
+						Entry("Trusted Launch", "TrustedLaunch"),
+						Entry("Kata", "Kata"),
+					)
+
+					DescribeTable("should not provision Ubuntu CVM without supported opt-in and GPU mode", func(enabled *bool, driver bool) {
+						nodeClass.Spec.Security.ConfidentialVM = enabled
+						if !driver {
+							nodeClass.Spec.GPU = &v1beta1.GPU{Mode: lo.ToPtr(v1beta1.GPUModeNone)}
+						}
+						prepareNodeClass("1.34.0")
+						instanceTypes, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+						Expect(err).ToNot(HaveOccurred())
+						if driver {
+							Expect(instanceTypes).ToNot(ContainElement(HaveField("Name", "Standard_NCC40ads_H100_v5")))
+						} else {
+							for _, name := range []string{"Standard_UbuntuSNP", "Standard_NCC40ads_H100_v5"} {
+								instanceType, found := lo.Find(instanceTypes, func(it *corecloudprovider.InstanceType) bool { return it.Name == name })
+								Expect(found).To(BeTrue())
+								Expect(instanceType.Offerings.Available()).To(BeEmpty())
+							}
+						}
+						pod := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: map[string]string{v1.LabelInstanceTypeStable: "Standard_NCC40ads_H100_v5"}})
+						ExpectProvisionedAndWaitForPromises(ctx, env.Client, cluster, cloudProvider, coreProvisioner, azureEnv, pod)
+						ExpectNotScheduled(ctx, env.Client, pod)
+						Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+						Expect(azureEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+					},
+						Entry("confidentialVM omitted", nil, false),
+						Entry("confidentialVM false", lo.ToPtr(false), false),
+						Entry("GPU default Driver mode", lo.ToPtr(true), true),
+					)
+				})
+			}
+
 			DescribeTable("should provision AzureContainerLinux with explicit Trusted Launch",
 				func(provisionMode string, fipsMode *v1beta1.FIPSMode, definition string, withOverrides bool, instanceType string, broadSelection ...bool) {
 					testOptions.ProvisionMode = provisionMode
@@ -438,14 +702,20 @@ var _ = Describe("CloudProvider", func() {
 							ExpectApplied(ctx, env.Client, nodeClass)
 							ExpectObjectReconciled(ctx, env.Client, statusController, nodeClass)
 
-							By("removing CVM images while Trusted Launch images remain ready")
+							By("retaining ordinary images but marking the opted-in NodeClass unready without CVM images")
 							nodeClass = ExpectExists(ctx, env.Client, nodeClass)
-							nodeClass.Status.Images = lo.Filter(nodeClass.Status.Images, func(image v1beta1.NodeImage, _ int) bool {
-								return !scheduling.NewNodeSelectorRequirements(image.Requirements...).Get(v1beta1.LabelSKUConfidentialComputingType).Has("SNP")
+							versions := azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions
+							azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = lo.Filter(versions, func(image *armcontainerservice.NodeImageVersion, _ int) bool {
+								return !strings.Contains(lo.FromPtr(image.SKU), "CVM")
 							})
-							Expect(nodeClass.GetImages()).ToNot(BeEmpty())
-							Expect(env.Client.Status().Update(ctx, nodeClass)).To(Succeed())
-							Expect(cloudProvider.validateNodeClass(ctx, nodeClass)).To(Succeed())
+							azureEnv.NodeImagesCache.Flush()
+							ExpectObjectReconciled(ctx, env.Client, statusController, nodeClass)
+							nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+							Expect(nodeClass.Status.Images).ToNot(BeEmpty())
+							Expect(lo.ContainsBy(nodeClass.Status.Images, func(image v1beta1.NodeImage) bool { return image.IsConfidentialVMImage() })).To(BeFalse())
+							Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).IsFalse()).To(BeTrue())
+							Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("ConfidentialVMImageNotFound"))
+							Expect(corecloudprovider.IsNodeClassNotReadyError(cloudProvider.validateNodeClass(ctx, nodeClass))).To(BeTrue())
 
 							By("adopting the existing SNP machine without another PUT or a panic")
 							adopted, err := CreateAndWaitForPromises(ctx, cloudProvider, azureEnv, retryClaim)
@@ -459,13 +729,15 @@ var _ = Describe("CloudProvider", func() {
 							By("blocking a new SNP launch while CVM images are absent")
 							newClaim := coretest.NodeClaim(karpv1.NodeClaim{
 								ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{karpv1.NodePoolLabelKey: nodePool.Name}},
-								Spec:       retryClaim.Spec,
+								Spec:       *retryClaim.Spec.DeepCopy(),
 							})
 							newClaim.Spec.Requirements[0].Values = []string{instanceType}
 							_, err = cloudProvider.Create(ctx, newClaim)
-							Expect(corecloudprovider.IsInsufficientCapacityError(err)).To(BeTrue())
+							Expect(corecloudprovider.IsNodeClassNotReadyError(err)).To(BeTrue())
 							Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(Equal(createCalls))
 
+							azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = versions
+							azureEnv.NodeImagesCache.Flush()
 							ExpectObjectReconciled(ctx, env.Client, statusController, nodeClass)
 							instanceTypes, err = cloudProvider.GetInstanceTypes(ctx, nodePool)
 							Expect(err).ToNot(HaveOccurred())

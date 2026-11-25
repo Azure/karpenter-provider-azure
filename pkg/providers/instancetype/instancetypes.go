@@ -253,6 +253,7 @@ func applyConfidentialImageAvailability(instanceTypes []*cloudprovider.InstanceT
 	}
 	// Apply the current launch policy after the cache, retaining inventory for adoption
 	// and drift. Copy changed types so toggling the policy cannot mutate prior results.
+	// Always copy the outer slice because callers may reorder the returned types.
 	return lo.Map(instanceTypes, func(instanceType *cloudprovider.InstanceType, _ int) *cloudprovider.InstanceType {
 		confidentialType := instanceType.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType)
 		isSNP := slices.Contains(confidentialType.Values(), skewer.ConfidentialComputingTypeSNP)
@@ -638,9 +639,18 @@ func (p *DefaultProvider) isInstanceTypeSupportedByConfidentialComputing(sku *sk
 	if confidentialType == "None" {
 		return true
 	}
-	return confidentialType == skewer.ConfidentialComputingTypeSNP &&
-		params.ImageFamily == v1beta1.AzureContainerLinuxImageFamily && params.ManagedSIG && !params.KataEnabled &&
-		getArchitecture(architecture) == karpv1.ArchitectureAmd64 && sku.IsHyperVGen2Supported()
+	if confidentialType != skewer.ConfidentialComputingTypeSNP || !params.ManagedSIG || params.KataEnabled ||
+		getArchitecture(architecture) != karpv1.ArchitectureAmd64 || !sku.IsHyperVGen2Supported() {
+		return false
+	}
+	switch params.ImageFamily {
+	case v1beta1.AzureContainerLinuxImageFamily:
+		return true
+	case v1beta1.UbuntuImageFamily, v1beta1.Ubuntu2404ImageFamily:
+		return params.FIPSMode != v1beta1.FIPSModeFIPS && !params.TrustedLaunch
+	default:
+		return false
+	}
 }
 
 func confidentialComputingType(sku *skewer.SKU) string {
