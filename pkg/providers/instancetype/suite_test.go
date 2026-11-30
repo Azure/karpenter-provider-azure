@@ -124,9 +124,9 @@ func TestAzure(t *testing.T) {
 	azureEnvBootstrap = test.NewEnvironment(ctxBootstrap, env)
 
 	fakeClock = &clock.FakeClock{}
-	cloudProvider = cloudprovider.New(azureEnv.InstanceTypesProvider, azureEnv.VMInstanceProvider, azureEnv.AKSMachineProvider, events.NewRecorder(&record.FakeRecorder{}), env.Client, azureEnv.ImageProvider, azureEnv.InstanceTypeStore)
-	cloudProviderNonZonal = cloudprovider.New(azureEnvNonZonal.InstanceTypesProvider, azureEnvNonZonal.VMInstanceProvider, azureEnvNonZonal.AKSMachineProvider, events.NewRecorder(&record.FakeRecorder{}), env.Client, azureEnvNonZonal.ImageProvider, azureEnv.InstanceTypeStore)
-	cloudProviderBootstrap = cloudprovider.New(azureEnvBootstrap.InstanceTypesProvider, azureEnvBootstrap.VMInstanceProvider, azureEnvBootstrap.AKSMachineProvider, events.NewRecorder(&record.FakeRecorder{}), env.Client, azureEnvBootstrap.ImageProvider, azureEnv.InstanceTypeStore)
+	cloudProvider = cloudprovider.New(azureEnv.InstanceTypesProvider, azureEnv.VMInstanceProvider, azureEnv.AKSMachineProvider, events.NewRecorder(&record.FakeRecorder{}), env.Client, azureEnv.ImageProvider, azureEnv.InstanceTypeStore, coreoptions.FromContext(ctx).LegacyNodeRepair)
+	cloudProviderNonZonal = cloudprovider.New(azureEnvNonZonal.InstanceTypesProvider, azureEnvNonZonal.VMInstanceProvider, azureEnvNonZonal.AKSMachineProvider, events.NewRecorder(&record.FakeRecorder{}), env.Client, azureEnvNonZonal.ImageProvider, azureEnv.InstanceTypeStore, coreoptions.FromContext(ctx).LegacyNodeRepair)
+	cloudProviderBootstrap = cloudprovider.New(azureEnvBootstrap.InstanceTypesProvider, azureEnvBootstrap.VMInstanceProvider, azureEnvBootstrap.AKSMachineProvider, events.NewRecorder(&record.FakeRecorder{}), env.Client, azureEnvBootstrap.ImageProvider, azureEnv.InstanceTypeStore, coreoptions.FromContext(ctxBootstrap).LegacyNodeRepair)
 
 	cluster = state.NewCluster(fakeClock, env.Client, cloudProvider)
 	clusterNonZonal = state.NewCluster(fakeClock, env.Client, cloudProviderNonZonal)
@@ -156,7 +156,7 @@ var _ = Describe("InstanceType Provider", func() {
 		testOptions = test.Options()
 		ctx = options.ToContext(ctx, testOptions)
 
-		nodeClass = test.AKSNodeClass()
+		nodeClass = test.AKSNodeClass(test.WithVersionBasedDefaults(env.Version))
 		test.ApplyDefaultStatus(nodeClass, env, testOptions.UseSIG)
 
 		nodePool = coretest.NodePool(karpv1.NodePool{
@@ -507,6 +507,84 @@ var _ = Describe("InstanceType Provider", func() {
 				Expect(node.Labels[karpv1.CapacityTypeLabelKey]).To(Equal(karpv1.CapacityTypeOnDemand))
 				Expect(node.Labels).To(HaveKeyWithValue(v1beta1.LabelPlacementScope, v1beta1.PlacementScopeZonal))
 			})
+
+			DescribeTable("should handle InvalidAvailabilityZone without bypassing placement requirements", func(bootstrap, allowRegional bool) {
+				testCtx, testEnv := ctx, azureEnv
+				testCluster, testProvider, testProvisioner := cluster, cloudProvider, coreProvisioner
+				if bootstrap {
+					testCtx, testEnv = ctxBootstrap, azureEnvBootstrap
+					testCluster, testProvider, testProvisioner = clusterBootstrap, cloudProviderBootstrap, coreProvisionerBootstrap
+				}
+				allowedZones := []string{fakeZone1}
+				if allowRegional {
+					allowedZones = append(allowedZones, zones.Regional)
+				}
+				coretest.ReplaceRequirements(nodePool,
+					karpv1.NodeSelectorRequirementWithMinValues{
+						Key: v1.LabelInstanceTypeStable, Operator: v1.NodeSelectorOpIn, Values: []string{defaultTestSKU.GetName()},
+					},
+					karpv1.NodeSelectorRequirementWithMinValues{
+						Key: karpv1.CapacityTypeLabelKey, Operator: v1.NodeSelectorOpIn, Values: []string{karpv1.CapacityTypeOnDemand},
+					},
+					karpv1.NodeSelectorRequirementWithMinValues{
+						Key: v1.LabelTopologyZone, Operator: v1.NodeSelectorOpIn, Values: allowedZones,
+					},
+				)
+				ExpectApplied(testCtx, env.Client, nodePool, nodeClass)
+				testEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.BeginError.Set(&azcore.ResponseError{
+					ErrorCode: "InvalidAvailabilityZone",
+					RawResponse: &http.Response{
+						Body: createSDKErrorBody("InvalidAvailabilityZone", "The requested availability zone is not supported."),
+					},
+				})
+
+				pod := coretest.UnschedulablePod()
+				ExpectProvisionedAndWaitForPromises(testCtx, env.Client, testCluster, testProvider, testProvisioner, testEnv, pod)
+				ExpectNotScheduled(testCtx, env.Client, pod)
+				vm := testEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Pop().VM
+				zone, err := zones.MakeAKSLabelZoneFromVM(&vm)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(zone).To(Equal(fakeZone1))
+				ExpectUnavailable(testEnv, defaultTestSKU, fakeZone1, karpv1.CapacityTypeOnDemand)
+				ExpectUnavailable(testEnv, defaultTestSKU, fakeZone1, karpv1.CapacityTypeSpot)
+				Expect(testEnv.UnavailableOfferingsCache.IsUnavailable(defaultTestSKU, zones.Regional, karpv1.CapacityTypeOnDemand)).To(BeFalse())
+
+				otherSKU := fake.MakeSKU("Standard_D2_v5")
+				Expect(testEnv.UnavailableOfferingsCache.IsUnavailable(otherSKU, fakeZone1, karpv1.CapacityTypeOnDemand)).To(BeFalse())
+				testEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.BeginError.Set(nil)
+				ExpectProvisionedAndWaitForPromises(testCtx, env.Client, testCluster, testProvider, testProvisioner, testEnv, pod)
+				if !allowRegional {
+					ExpectNotScheduled(testCtx, env.Client, pod)
+					Expect(testEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+				} else {
+					node := ExpectScheduled(testCtx, env.Client, pod)
+					Expect(node.Labels[v1.LabelInstanceTypeStable]).To(Equal(defaultTestSKU.GetName()))
+					Expect(node.Labels[v1.LabelTopologyZone]).To(Equal(zones.Regional))
+					Expect(node.Labels[v1beta1.LabelPlacementScope]).To(Equal(v1beta1.PlacementScopeRegional))
+				}
+
+				coretest.ReplaceRequirements(nodePool,
+					karpv1.NodeSelectorRequirementWithMinValues{
+						Key: v1.LabelInstanceTypeStable, Operator: v1.NodeSelectorOpIn, Values: []string{otherSKU.GetName()},
+					},
+					karpv1.NodeSelectorRequirementWithMinValues{
+						Key: v1.LabelTopologyZone, Operator: v1.NodeSelectorOpIn, Values: []string{fakeZone1},
+					},
+				)
+				ExpectApplied(testCtx, env.Client, nodePool)
+				otherPod := coretest.UnschedulablePod(coretest.PodOptions{NodeSelector: map[string]string{
+					v1.LabelInstanceTypeStable: otherSKU.GetName(), v1.LabelTopologyZone: fakeZone1,
+				}})
+				ExpectProvisionedAndWaitForPromises(testCtx, env.Client, testCluster, testProvider, testProvisioner, testEnv, otherPod)
+				node := ExpectScheduled(testCtx, env.Client, otherPod)
+				Expect(node.Labels[v1.LabelInstanceTypeStable]).To(Equal(otherSKU.GetName()))
+				Expect(node.Labels[v1.LabelTopologyZone]).To(Equal(fakeZone1))
+			},
+				Entry("scriptless with regional fallback", false, true),
+				Entry("scriptless with a required zone", false, false),
+				Entry("bootstrapping client with regional fallback", true, true),
+				Entry("bootstrapping client with a required zone", true, false),
+			)
 
 			It("should fail to provision when AllocationFailure errors are hit, then switch placement and succeed", func() {
 				// Create nodepool that has both ondemand and spot capacity types enabled
@@ -1134,9 +1212,7 @@ var _ = Describe("InstanceType Provider", func() {
 			Context("OS disk placement resolution", func() {
 				DescribeTable("should not select an ephemeral placement when Managed is requested",
 					func(skuName string, sizeGiB int32) {
-						testNodeClass := test.AKSNodeClass()
-						testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr(sizeGiB)
-						testNodeClass.Spec.OSDiskType = lo.ToPtr(v1beta1.OSDiskTypeManaged)
+						testNodeClass := test.AKSNodeClass(test.WithManagedOSDiskSizeGB(sizeGiB))
 
 						sku := fake.MakeSKU(skuName)
 						profile := resolveOSDiskProfile(sku, testNodeClass)
@@ -1149,8 +1225,7 @@ var _ = Describe("InstanceType Provider", func() {
 				)
 				DescribeTable("should keep fit boundaries independent from legacy label values",
 					func(skuName string, maxSizeGiB int32, expectedPlacement armcompute.DiffDiskPlacement) {
-						testNodeClass := test.AKSNodeClass()
-						testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr(maxSizeGiB)
+						testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(maxSizeGiB))
 						profile := resolveOSDiskProfile(fake.MakeSKU(skuName), testNodeClass)
 						Expect(profile.Placement).ToNot(BeNil())
 						Expect(*profile.Placement).To(Equal(expectedPlacement))
@@ -1166,8 +1241,7 @@ var _ = Describe("InstanceType Provider", func() {
 				)
 				DescribeTable("should enforce the global ephemeral OS disk size limit",
 					func(sizeGiB int32, expectEphemeral bool) {
-						testNodeClass := test.AKSNodeClass()
-						testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr(sizeGiB)
+						testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(sizeGiB))
 						profile := resolveOSDiskProfile(fake.MakeSKU("Standard_D128ds_v6"), testNodeClass)
 						Expect(profile.Type).To(Equal(lo.Ternary(expectEphemeral, armcontainerservice.OSDiskTypeEphemeral, armcontainerservice.OSDiskTypeManaged)))
 					},
@@ -1178,8 +1252,7 @@ var _ = Describe("InstanceType Provider", func() {
 					func(placements string, expected armcompute.DiffDiskPlacement) {
 						sku := withSKUCapability(fake.MakeSKU("Standard_D64s_v3"), "SupportedEphemeralOSDiskPlacements", placements)
 						sku = withSKUCapability(sku, "NvmeDiskSizeInMiB", strconv.FormatInt(2048*int64(units.GiB)/int64(units.MiB), 10))
-						testNodeClass := test.AKSNodeClass()
-						testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](128)
+						testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(128))
 
 						profile := resolveOSDiskProfile(sku, testNodeClass)
 						Expect(profile.Placement).ToNot(BeNil())
@@ -1192,15 +1265,13 @@ var _ = Describe("InstanceType Provider", func() {
 				)
 				It("should reject present placement metadata with no recognized tokens", func() {
 					sku := withSKUCapability(fake.MakeSKU("Standard_D64s_v3"), "SupportedEphemeralOSDiskPlacements", "NvmeDiskV2")
-					testNodeClass := test.AKSNodeClass()
-					testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](128)
+					testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(128))
 
 					Expect(resolveOSDiskProfile(sku, testNodeClass).Placement).To(BeNil())
 				})
 				It("should retain legacy placement inference when placement metadata is absent", func() {
 					sku := withoutEphemeralOSDiskPlacementCapability(fake.MakeSKU("Standard_D64s_v3"))
-					testNodeClass := test.AKSNodeClass()
-					testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](128)
+					testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(128))
 
 					profile := resolveOSDiskProfile(sku, testNodeClass)
 					Expect(profile.Placement).ToNot(BeNil())
@@ -1210,8 +1281,7 @@ var _ = Describe("InstanceType Provider", func() {
 					sku := withoutEphemeralOSDiskPlacementCapability(fake.MakeSKU("Standard_D64s_v3"))
 					sku = withSKUCapability(sku, "CachedDiskBytes", strconv.FormatInt(50*int64(units.GiB), 10))
 					sku = withSKUCapability(sku, "MaxResourceVolumeMB", strconv.FormatInt(75*int64(units.GiB)/int64(units.MiB), 10))
-					testNodeClass := test.AKSNodeClass()
-					testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](60)
+					testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(60))
 
 					profile := resolveOSDiskProfile(sku, testNodeClass)
 					Expect(profile.Placement).ToNot(BeNil())
@@ -1220,8 +1290,7 @@ var _ = Describe("InstanceType Provider", func() {
 				It("should prefer resource disk over NVMe when cache does not fit", func() {
 					sku := withSKUCapability(fake.MakeSKU("Standard_B20ms"), "SupportedEphemeralOSDiskPlacements", "CacheDisk,ResourceDisk,NvmeDisk")
 					sku = withSKUCapability(sku, "NvmeDiskSizeInMiB", strconv.FormatInt(2048*int64(units.GiB)/int64(units.MiB), 10))
-					testNodeClass := test.AKSNodeClass()
-					testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](128)
+					testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(128))
 
 					profile := resolveOSDiskProfile(sku, testNodeClass)
 					Expect(profile.Placement).ToNot(BeNil())
@@ -1230,15 +1299,13 @@ var _ = Describe("InstanceType Provider", func() {
 				It("should ignore a malformed eligible placement capacity", func() {
 					sku := withSKUCapability(fake.MakeSKU("Standard_D64s_v3"), "SupportedEphemeralOSDiskPlacements", "CacheDisk")
 					sku = withSKUCapability(sku, "CachedDiskBytes", "invalid")
-					testNodeClass := test.AKSNodeClass()
-					testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](1)
+					testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(1))
 					Expect(resolveOSDiskProfile(sku, testNodeClass).Placement).To(BeNil())
 				})
 			})
 			DescribeTable("should reserve exactly one GiB of local storage for Trusted Launch",
 				func(sku *skewer.SKU, sizeGiB int32, trustedLaunch *v1beta1.TrustedLaunch, expected bool) {
-					testNodeClass := test.AKSNodeClass()
-					testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr(sizeGiB)
+					testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(sizeGiB))
 					testNodeClass.Spec.Security = &v1beta1.Security{TrustedLaunch: trustedLaunch}
 
 					Expect(resolveOSDiskProfile(sku, testNodeClass).Type).To(Equal(lo.Ternary(expected, armcontainerservice.OSDiskTypeEphemeral, armcontainerservice.OSDiskTypeManaged)))
@@ -1256,8 +1323,7 @@ var _ = Describe("InstanceType Provider", func() {
 			It("should allow a 2040-GiB disk when the placement has one GiB of Trusted Launch headroom", func() {
 				sku := withSKUCapability(fake.MakeSKU("Standard_D64s_v3"), "SupportedEphemeralOSDiskPlacements", "ResourceDisk")
 				sku = withSKUCapability(sku, "MaxResourceVolumeMB", strconv.FormatInt(2041*int64(units.GiB)/int64(units.MiB), 10))
-				testNodeClass := test.AKSNodeClass()
-				testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](2040)
+				testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(2040))
 				testNodeClass.Spec.Security = &v1beta1.Security{
 					TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true)},
 				}
@@ -1267,8 +1333,7 @@ var _ = Describe("InstanceType Provider", func() {
 				Expect(*profile.Placement).To(Equal(armcompute.DiffDiskPlacementResourceDisk))
 			})
 			It("should continue to resource disk when Trusted Launch consumes an exact-fit cache boundary", func() {
-				testNodeClass := test.AKSNodeClass()
-				testNodeClass.Spec.OSDiskSizeGB = lo.ToPtr[int32](30)
+				testNodeClass := test.AKSNodeClass(test.WithEphemeralOSDiskGB(30))
 				testNodeClass.Spec.Security = &v1beta1.Security{
 					TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true)},
 				}
@@ -1976,7 +2041,27 @@ var _ = Describe("InstanceType Provider", func() {
 			azureLinuxGen1ImageDefinition := lo.Ternary(expectUseAzureLinux3, imagefamily.AzureLinux3Gen1ImageDefinition, imagefamily.AzureLinuxGen1ImageDefinition)
 			azureLinuxGen2ArmImageDefinition := lo.Ternary(expectUseAzureLinux3, imagefamily.AzureLinux3Gen2ArmImageDefinition, imagefamily.AzureLinuxGen2ArmImageDefinition)
 
-			DescribeTable("should select the right Shared Image Gallery image for a given instance type", func(instanceType string, imageFamily string, expectedImageDefinition string, expectedGalleryRG string, expectedGalleryURL string) {
+			v132 := new(semver.MustParse("1.32.0"))
+			v137 := new(semver.MustParse("1.37.0"))
+
+			DescribeTable("should select the right Shared Image Gallery image for a given instance type", func(
+				instanceType string,
+				imageFamily string,
+				expectedImageDefinition string,
+				expectedGalleryRG string,
+				expectedGalleryURL string,
+				minK8sVersion *semver.Version, // Minimum bound (inclusive) for which this test case applies
+				maxK8sVersion *semver.Version, // Maximum bound (exclusive) for which this test case applies
+			) {
+				kubernetesVersion, err := semver.Parse(lo.FromPtr(nodeClass.Status.KubernetesVersion))
+				Expect(err).ToNot(HaveOccurred())
+				if minK8sVersion != nil && kubernetesVersion.LT(*minK8sVersion) {
+					Skip(fmt.Sprintf("requires Kubernetes >= %s; found %s", *minK8sVersion, kubernetesVersion))
+				}
+				if maxK8sVersion != nil && !kubernetesVersion.LT(*maxK8sVersion) {
+					Skip(fmt.Sprintf("requires Kubernetes < %s; found %s", *maxK8sVersion, kubernetesVersion))
+				}
+
 				options := test.Options(test.OptionsFields{
 					UseSIG: lo.ToPtr(true),
 				})
@@ -2005,15 +2090,34 @@ var _ = Describe("InstanceType Provider", func() {
 
 			},
 
-				Entry("Gen2, Gen1 instance type with AKSUbuntu image family", "Standard_D2_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName),
-				Entry("Gen1 instance type with AKSUbuntu image family", "Standard_D2_v3", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen1ImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName),
-				Entry("ARM instance type with AKSUbuntu image family", "Standard_D16plds_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ArmImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName),
-				Entry("Gen2 instance type with AzureLinux image family", "Standard_D2_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ImageDefinition, imagefamily.AKSAzureLinuxResourceGroup, imagefamily.AKSAzureLinuxGalleryName),
-				Entry("Gen1 instance type with AzureLinux image family", "Standard_D2_v3", v1beta1.AzureLinuxImageFamily, azureLinuxGen1ImageDefinition, imagefamily.AKSAzureLinuxResourceGroup, imagefamily.AKSAzureLinuxGalleryName),
-				Entry("ARM instance type with AzureLinux image family", "Standard_D16plds_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ArmImageDefinition, imagefamily.AKSAzureLinuxResourceGroup, imagefamily.AKSAzureLinuxGalleryName),
+				Entry("Gen2, Gen1 instance type with Ubuntu2204 image family", "Standard_D2_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, nil, v137),
+				Entry("Gen1 instance type with Ubuntu2204 image family", "Standard_D2_v3", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen1ImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, nil, v137),
+				Entry("ARM instance type with Ubuntu2204 image family", "Standard_D16plds_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ArmImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, nil, v137),
+				Entry("Gen2 instance type with Ubuntu2404 image family", "Standard_D2_v5", v1beta1.Ubuntu2404ImageFamily, imagefamily.Ubuntu2404Gen2ImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, v132, nil),
+				Entry("Gen1 instance type with Ubuntu2404 image family", "Standard_D2_v3", v1beta1.Ubuntu2404ImageFamily, imagefamily.Ubuntu2404Gen1ImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, v132, nil),
+				Entry("ARM instance type with Ubuntu2404 image family", "Standard_D16plds_v5", v1beta1.Ubuntu2404ImageFamily, imagefamily.Ubuntu2404Gen2ArmImageDefinition, imagefamily.AKSUbuntuResourceGroup, imagefamily.AKSUbuntuGalleryName, v132, nil),
+				Entry("Gen2 instance type with AzureLinux image family", "Standard_D2_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ImageDefinition, imagefamily.AKSAzureLinuxResourceGroup, imagefamily.AKSAzureLinuxGalleryName, nil, nil),
+				Entry("Gen1 instance type with AzureLinux image family", "Standard_D2_v3", v1beta1.AzureLinuxImageFamily, azureLinuxGen1ImageDefinition, imagefamily.AKSAzureLinuxResourceGroup, imagefamily.AKSAzureLinuxGalleryName, nil, nil),
+				Entry("ARM instance type with AzureLinux image family", "Standard_D16plds_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ArmImageDefinition, imagefamily.AKSAzureLinuxResourceGroup, imagefamily.AKSAzureLinuxGalleryName, nil, nil),
 			)
 			DescribeTable("should select the right image for a given instance type",
-				func(instanceType string, imageFamily string, expectedImageDefinition string, expectedGalleryURL string) {
+				func(
+					instanceType string,
+					imageFamily string,
+					expectedImageDefinition string,
+					expectedGalleryURL string,
+					minK8sVersion *semver.Version, // Minimum bound (inclusive) for which this test case applies
+					maxK8sVersion *semver.Version, // Maximum bound (exclusive) for which this test case applies
+				) {
+					kubernetesVersion, err := semver.Parse(lo.FromPtr(nodeClass.Status.KubernetesVersion))
+					Expect(err).ToNot(HaveOccurred())
+					if minK8sVersion != nil && kubernetesVersion.LT(*minK8sVersion) {
+						Skip(fmt.Sprintf("requires Kubernetes >= %s; found %s", *minK8sVersion, kubernetesVersion))
+					}
+					if maxK8sVersion != nil && !kubernetesVersion.LT(*maxK8sVersion) {
+						Skip(fmt.Sprintf("requires Kubernetes < %s; found %s", *maxK8sVersion, kubernetesVersion))
+					}
+
 					statusController := status.NewController(env.Client, azureEnv.SubscriptionID, fake.Region, azureEnv.KubernetesVersionProvider, azureEnv.ImageProvider, env.KubernetesInterface, env.KubernetesInterface, azureEnv.DynamicInterface, azureEnv.SubnetsAPI, azureEnv.DiskEncryptionSetsAPI, testOptions.ParsedDiskEncryptionSetID, options.FromContext(ctx).NetworkPolicy, options.FromContext(ctx).NetworkPlugin,
 						azureEnv.CapacityReservationGroupsAPI, azureEnv.CapacityReservationsAPI, azureEnv.InstanceTypesProvider, azureEnv.UnavailableOfferingsCache, testOptions.SystemNamespace)
 					nodeClass.Spec.ImageFamily = lo.ToPtr(imageFamily)
@@ -2039,18 +2143,24 @@ var _ = Describe("InstanceType Provider", func() {
 					cluster.Reset()
 					azureEnv.Reset(ctx)
 				},
-				Entry("Gen2, Gen1 instance type with AKSUbuntu image family",
-					"Standard_D2_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL),
-				Entry("Gen1 instance type with AKSUbuntu image family",
-					"Standard_D2_v3", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen1ImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL),
-				Entry("ARM instance type with AKSUbuntu image family",
-					"Standard_D16plds_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ArmImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL),
+				Entry("Gen2, Gen1 instance type with Ubuntu2204 image family",
+					"Standard_D2_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL, nil, v137),
+				Entry("Gen1 instance type with Ubuntu2204 image family",
+					"Standard_D2_v3", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen1ImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL, nil, v137),
+				Entry("ARM instance type with Ubuntu2204 image family",
+					"Standard_D16plds_v5", v1beta1.Ubuntu2204ImageFamily, imagefamily.Ubuntu2204Gen2ArmImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL, nil, v137),
+				Entry("Gen2 instance type with Ubuntu2404 image family",
+					"Standard_D2_v5", v1beta1.Ubuntu2404ImageFamily, imagefamily.Ubuntu2404Gen2ImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL, v132, nil),
+				Entry("Gen1 instance type with Ubuntu2404 image family",
+					"Standard_D2_v3", v1beta1.Ubuntu2404ImageFamily, imagefamily.Ubuntu2404Gen1ImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL, v132, nil),
+				Entry("ARM instance type with Ubuntu2404 image family",
+					"Standard_D16plds_v5", v1beta1.Ubuntu2404ImageFamily, imagefamily.Ubuntu2404Gen2ArmImageDefinition, imagefamily.AKSUbuntuPublicGalleryURL, v132, nil),
 				Entry("Gen2 instance type with AzureLinux image family",
-					"Standard_D2_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ImageDefinition, imagefamily.AKSAzureLinuxPublicGalleryURL),
+					"Standard_D2_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ImageDefinition, imagefamily.AKSAzureLinuxPublicGalleryURL, nil, nil),
 				Entry("Gen1 instance type with AzureLinux image family",
-					"Standard_D2_v3", v1beta1.AzureLinuxImageFamily, azureLinuxGen1ImageDefinition, imagefamily.AKSAzureLinuxPublicGalleryURL),
+					"Standard_D2_v3", v1beta1.AzureLinuxImageFamily, azureLinuxGen1ImageDefinition, imagefamily.AKSAzureLinuxPublicGalleryURL, nil, nil),
 				Entry("ARM instance type with AzureLinux image family",
-					"Standard_D16plds_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ArmImageDefinition, imagefamily.AKSAzureLinuxPublicGalleryURL),
+					"Standard_D16plds_v5", v1beta1.AzureLinuxImageFamily, azureLinuxGen2ArmImageDefinition, imagefamily.AKSAzureLinuxPublicGalleryURL, nil, nil),
 			)
 		})
 
@@ -2988,8 +3098,20 @@ var _ = Describe("InstanceType Provider", func() {
 				Expect(instanceTypes).ShouldNot(ContainElement(WithTransform(getName, Equal("Standard_DC8s_v3"))))
 			})
 
+			// Simulate these tests at a fixed time to avoid errors across day boundaries (when the test runs cross midnight UTC)
+			now := time.Date(2026, time.January, 15, 23, 59, 59, 0, time.UTC)
 			DescribeTable("filtering SKUs by retirement date",
-				func(retirementDate *string, expectedToBeAvailable bool) {
+				func(now time.Time, retirementDate *string, expectedToBeAvailable bool) {
+					retirementClock := clock.NewFakeClock(now)
+					provider := instancetype.NewDefaultProvider(
+						fake.Region,
+						azureEnv.InstanceTypeCache,
+						azureEnv.SKUsAPI,
+						azureEnv.PricingProvider,
+						azureEnv.UnavailableOfferingsCache,
+						azureEnv.QuotaProvider,
+						retirementClock,
+					)
 					capabilities := []compute.ResourceSkuCapabilities{
 						{Name: lo.ToPtr("vCPUs"), Value: lo.ToPtr("2")},
 						{Name: lo.ToPtr("MemoryGB"), Value: lo.ToPtr("8")},
@@ -3012,20 +3134,27 @@ var _ = Describe("InstanceType Provider", func() {
 						Capabilities: &capabilities,
 					})
 
-					Expect(azureEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
-					_, err := azureEnv.InstanceTypesProvider.Get(ctx, "Standard_TestRetirement_v1")
+					Expect(provider.UpdateInstanceTypes(ctx)).To(Succeed())
+					_, err := provider.Get(ctx, "Standard_TestRetirement_v1")
 					if expectedToBeAvailable {
 						Expect(err).NotTo(HaveOccurred())
 					} else {
 						Expect(err).To(HaveOccurred())
 					}
 				},
-				Entry("retains a SKU without a retirement date", nil, true),
-				Entry("retains a SKU retiring in more than six months", lo.ToPtr(time.Now().UTC().AddDate(0, 7, 0).Format("01/02/2006")), true),
-				Entry("retains a SKU retiring in exactly six months", lo.ToPtr(time.Now().UTC().AddDate(0, 6, 0).Format("01/02/2006")), true),
-				Entry("filters a SKU retiring with less than six months", lo.ToPtr(time.Now().UTC().AddDate(0, 5, 0).Format("01/02/2006")), false),
-				Entry("filters an already retired SKU", lo.ToPtr(time.Now().UTC().AddDate(0, -1, 0).Format("01/02/2006")), false),
-				Entry("retains a SKU with an invalid retirement date", lo.ToPtr("not-a-date"), true),
+				Entry("retains a SKU without a retirement date", now, nil, true),
+				Entry("retains a SKU retiring in more than six months", now, lo.ToPtr("08/15/2026"), true),
+				Entry("retains a SKU retiring in exactly six months", now, lo.ToPtr("07/15/2026"), true),
+				Entry("filters a SKU retiring one day before the cutoff", now, lo.ToPtr("07/14/2026"), false),
+				Entry("retains a SKU retiring one day after the cutoff", now, lo.ToPtr("07/16/2026"), true),
+				Entry("filters a SKU retiring with less than six months", now, lo.ToPtr("06/15/2026"), false),
+				Entry("filters an already retired SKU", now, lo.ToPtr("12/15/2025"), false),
+				Entry("retains a SKU with an invalid retirement date", now, lo.ToPtr("not-a-date"), true),
+				Entry("filters a SKU exactly at UTC midnight", now.Add(time.Second), lo.ToPtr("07/15/2026"), false),
+				Entry("retains a SKU retiring on the cutoff across a leap year",
+					time.Date(2023, time.August, 31, 12, 0, 0, 0, time.UTC), lo.ToPtr("03/02/2024"), true),
+				Entry("filters a SKU retiring one day before the cutoff when adding six months rolls past a leap year",
+					time.Date(2023, time.August, 31, 12, 0, 0, 0, time.UTC), lo.ToPtr("03/01/2024"), false),
 			)
 		})
 		Context("Filtering GPU SKUs AzureContainerLinux", func() {
@@ -3056,12 +3185,11 @@ var _ = Describe("InstanceType Provider", func() {
 					})
 				}
 				Expect(azureEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
-				nc := test.AKSNodeClass()
+				nc := test.AKSNodeClass(test.WithImageFamily(v1beta1.Ubuntu2204ImageFamily))
 				// GPU driver installation is independent of OS compatibility; don't let it mask filtering.
 				nc.Spec.GPU = &v1beta1.GPU{Mode: lo.ToPtr(v1beta1.GPUModeNone)}
 				nc.Spec.Security = &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}}
 				getName := func(it *corecloudprovider.InstanceType) string { return it.Name }
-				nc.Spec.ImageFamily = lo.ToPtr(v1beta1.Ubuntu2204ImageFamily)
 				baseline, err := azureEnv.InstanceTypesProvider.List(ctx, nc)
 				Expect(err).ToNot(HaveOccurred())
 				for _, name := range []string{"Standard_NC24ads_A100_v4", "Standard_NC144ds_xl_RTXPRO6000BSE_v6", "Standard_NV4ads_V710_v5"} {
@@ -3219,8 +3347,7 @@ var _ = Describe("InstanceType Provider", func() {
 			getName := func(instanceType *corecloudprovider.InstanceType) string { return instanceType.Name }
 
 			listFor := func(runtime *v1beta1.WorkloadRuntime) corecloudprovider.InstanceTypes {
-				nc := test.AKSNodeClass()
-				nc.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureLinuxImageFamily)
+				nc := test.AKSNodeClass(test.WithImageFamily(v1beta1.AzureLinuxImageFamily))
 				nc.Spec.WorkloadRuntime = runtime
 				ExpectApplied(ctx, env.Client, nc)
 				its, err := azureEnv.InstanceTypesProvider.List(ctx, nc)
@@ -4345,7 +4472,7 @@ var _ = Describe("InstanceType Provider", func() {
 			}
 		})
 
-		It("should invalidate instance type cache when quota data changes", func() {
+		It("should reapply quota without invalidating the instance type cache", func() {
 			targetFamily := defaultTestSKU.GetFamilyName()
 			Expect(targetFamily).ToNot(BeEmpty())
 			Expect(azureEnv.InstanceTypeCache.ItemCount()).To(BeZero())
@@ -4388,7 +4515,7 @@ var _ = Describe("InstanceType Provider", func() {
 			)
 			lo.Must0(azureEnv.QuotaProvider.Update(ctx))
 
-			// Second call should reflect the new quota (cache invalidated by SeqNum change)
+			// Second call should reflect the new quota without rebuilding the base cache.
 			instanceTypes, err = azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
 			Expect(err).To(BeNil())
 			Expect(azureEnv.InstanceTypeCache.ItemCount()).To(Equal(1))
@@ -4405,6 +4532,67 @@ var _ = Describe("InstanceType Provider", func() {
 				}
 			}
 			Expect(foundFamily).To(BeTrue(), "expected to find instance types in the target family")
+		})
+
+		It("should apply local quota adjustments over a warm instance type cache", func() {
+			targetFamily := defaultTestSKU.GetFamilyName()
+			vCPUs := lo.Must(defaultTestSKU.VCPU())
+			azureEnv.UsageAPI.Usages.Append(&armcompute.Usage{
+				Name:         &armcompute.UsageName{Value: lo.ToPtr(targetFamily)},
+				CurrentValue: lo.ToPtr(int32(100 - vCPUs)),
+				Limit:        lo.ToPtr[int64](100),
+			})
+			lo.Must0(azureEnv.QuotaProvider.Update(ctx))
+
+			// Warm the cache and retain the quota-independent base instance type.
+			instanceTypes, err := azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			base, found := lo.Find(instanceTypes, func(instanceType *corecloudprovider.InstanceType) bool {
+				return instanceType.Name == defaultTestSKU.GetName()
+			})
+			Expect(found).To(BeTrue())
+			Expect(lo.Filter(base.Offerings, func(offering *corecloudprovider.Offering, _ int) bool {
+				return offering.CapacityType() == karpv1.CapacityTypeOnDemand && offering.Available
+			})).ToNot(BeEmpty())
+			Expect(azureEnv.InstanceTypeCache.ItemCount()).To(Equal(1))
+
+			generation := azureEnv.QuotaProvider.SnapshotGeneration()
+			quotaNodeClaim := &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", UID: "uid"}}
+			Expect(azureEnv.QuotaProvider.RecordCreate(generation, quotaNodeClaim, targetFamily, vCPUs)).To(BeTrue())
+
+			// Exhausting quota must return a modified copy without flushing or mutating the cached base.
+			instanceTypes, err = azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			exhausted, found := lo.Find(instanceTypes, func(instanceType *corecloudprovider.InstanceType) bool {
+				return instanceType.Name == defaultTestSKU.GetName()
+			})
+			Expect(found).To(BeTrue())
+			Expect(exhausted).ToNot(BeIdenticalTo(base))
+			Expect(lo.Filter(exhausted.Offerings, func(offering *corecloudprovider.Offering, _ int) bool {
+				return offering.CapacityType() == karpv1.CapacityTypeOnDemand && offering.Available
+			})).To(BeEmpty())
+			Expect(azureEnv.InstanceTypeCache.ItemCount()).To(Equal(1))
+
+			// Repeated reads at the same quota sequence number reuse the cached adjusted instance type.
+			instanceTypes, err = azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			cachedExhausted, found := lo.Find(instanceTypes, func(instanceType *corecloudprovider.InstanceType) bool {
+				return instanceType.Name == defaultTestSKU.GetName()
+			})
+			Expect(found).To(BeTrue())
+			Expect(cachedExhausted).To(BeIdenticalTo(exhausted))
+
+			Expect(azureEnv.QuotaProvider.RecordDelete(quotaNodeClaim, targetFamily, vCPUs)).To(BeTrue())
+
+			// Releasing quota should reuse the original cached pointer since no projection change is needed.
+			instanceTypes, err = azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			released, found := lo.Find(instanceTypes, func(instanceType *corecloudprovider.InstanceType) bool {
+				return instanceType.Name == defaultTestSKU.GetName()
+			})
+			Expect(found).To(BeTrue())
+			Expect(released).To(BeIdenticalTo(base))
+			Expect(azureEnv.InstanceTypeCache.ItemCount()).To(Equal(1))
 		})
 	})
 
@@ -4635,6 +4823,68 @@ var _ = Describe("InstanceType Provider", func() {
 				Expect(vm.Properties.CapacityReservation).To(BeNil())
 			})
 		})
+	})
+
+	Context("Flex", func() {
+		DescribeTable("should provision a pod on a Flex node", func(provisionMode, skuName, skuSize string) {
+			provisionCtx, provisionEnv := ctx, azureEnv
+			provisionCluster, provisionCloudProvider, provisioner := cluster, cloudProvider, coreProvisioner
+			if provisionMode == consts.ProvisionModeBootstrappingClient {
+				provisionCtx, provisionEnv = ctxBootstrap, azureEnvBootstrap
+				provisionCluster, provisionCloudProvider, provisioner = clusterBootstrap, cloudProviderBootstrap, coreProvisionerBootstrap
+			}
+			// D16 is an alternative candidate, but this small pod is expected to use D8.
+			for _, vcpus := range []int{8, 16} {
+				provisionEnv.SKUsAPI.AdditionalSKUs = append(provisionEnv.SKUsAPI.AdditionalSKUs, compute.ResourceSku{
+					Name:         lo.ToPtr(fmt.Sprintf("D%d_%s", vcpus, skuSize)),
+					Size:         lo.ToPtr(skuSize),
+					Tier:         lo.ToPtr("Standard"),
+					Family:       lo.ToPtr("DFlexFamily"),
+					ResourceType: lo.ToPtr("virtualMachines"),
+					Locations:    &[]string{fake.Region},
+					LocationInfo: &[]compute.ResourceSkuLocationInfo{{Location: lo.ToPtr(fake.Region), Zones: &[]string{"1", "2", "3"}}},
+					Capabilities: &[]compute.ResourceSkuCapabilities{
+						{Name: lo.ToPtr("vCPUs"), Value: lo.ToPtr(fmt.Sprint(vcpus))},
+						{Name: lo.ToPtr("vCPUsAvailable"), Value: lo.ToPtr(fmt.Sprint(vcpus))},
+						{Name: lo.ToPtr("MemoryGB"), Value: lo.ToPtr(fmt.Sprint(vcpus * 4))},
+						{Name: lo.ToPtr("CpuArchitectureType"), Value: lo.ToPtr("x64")},
+						{Name: lo.ToPtr("HyperVGenerations"), Value: lo.ToPtr("V1,V2")},
+						{Name: lo.ToPtr("AcceleratedNetworkingEnabled"), Value: lo.ToPtr("True")},
+						{Name: lo.ToPtr("MaxNetworkInterfaces"), Value: lo.ToPtr("4")},
+					},
+				})
+			}
+			Expect(provisionEnv.InstanceTypesProvider.UpdateInstanceTypes(provisionCtx)).To(Succeed())
+
+			nodeClass.Spec.OSDiskType = lo.ToPtr(v1beta1.OSDiskTypeManaged)
+			coretest.ReplaceRequirements(nodePool,
+				karpv1.NodeSelectorRequirementWithMinValues{
+					Key: v1beta1.LabelSKUSeries, Operator: v1.NodeSelectorOpIn, Values: []string{"D_" + skuSize},
+				},
+				karpv1.NodeSelectorRequirementWithMinValues{
+					Key: karpv1.CapacityTypeLabelKey, Operator: v1.NodeSelectorOpIn, Values: []string{karpv1.CapacityTypeOnDemand},
+				},
+			)
+			ExpectApplied(provisionCtx, env.Client, nodePool, nodeClass)
+			pod := coretest.UnschedulablePod(coretest.PodOptions{ResourceRequirements: v1.ResourceRequirements{
+				Requests: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("1"),
+					v1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			}})
+			ExpectProvisionedAndWaitForPromises(provisionCtx, env.Client, provisionCluster, provisionCloudProvider, provisioner, provisionEnv, pod)
+			node := ExpectScheduled(provisionCtx, env.Client, pod)
+			Expect(node.Labels[v1.LabelInstanceTypeStable]).To(Equal(skuName))
+
+			Expect(provisionEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(Equal(1))
+			vm := provisionEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Pop().VM
+			Expect(lo.FromPtr(vm.Properties.HardwareProfile.VMSize)).To(Equal(armcompute.VirtualMachineSizeTypes(skuName)))
+		},
+			Entry("Flex with scriptless", consts.ProvisionModeAKSScriptless, "D8_Flex", "Flex"),
+			Entry("Flex with bootstrap client", consts.ProvisionModeBootstrappingClient, "D8_Flex", "Flex"),
+			Entry("Flex Prime with scriptless", consts.ProvisionModeAKSScriptless, "D8_Flex_Prime", "Flex_Prime"),
+			Entry("Flex Prime with bootstrap client", consts.ProvisionModeBootstrappingClient, "D8_Flex_Prime", "Flex_Prime"),
+		)
 	})
 })
 

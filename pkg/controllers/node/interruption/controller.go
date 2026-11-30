@@ -95,9 +95,11 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
 	log.FromContext(ctx).Info("initiated spot interruption", "deadline", timestamp)
 	c.publish(node, corev1.EventTypeWarning, "SpotInterrupted", fmt.Sprintf("Azure Spot preemption; draining against termination deadline %s", timestamp))
 	metrics.NodeClaimsDisruptedTotal.Inc(map[string]string{
-		metrics.ReasonLabel:       "spot_interruption",
-		metrics.NodePoolLabel:     nodeClaim.Labels[karpv1.NodePoolLabelKey],
-		metrics.CapacityTypeLabel: nodeClaim.Labels[karpv1.CapacityTypeLabelKey],
+		metrics.ReasonLabel:              "spot_interruption",
+		metrics.NodePoolLabel:            nodeClaim.Labels[karpv1.NodePoolLabelKey],
+		metrics.CapacityTypeLabel:        nodeClaim.Labels[karpv1.CapacityTypeLabelKey],
+		metrics.ConsolidationPolicyLabel: "",
+		metrics.TerminationModeLabel:     nodeclaimutils.DisruptionTerminationMode(nodeClaim),
 	})
 	return reconcile.Result{}, nil
 }

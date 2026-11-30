@@ -27,6 +27,7 @@ import (
 
 	"github.com/patrickmn/go-cache"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
@@ -181,17 +182,19 @@ func NewRegionalEnvironment(ctx context.Context, env *coretest.Environment, regi
 	unavailableOfferingsCache := azurecache.NewUnavailableOfferings()
 
 	// Providers
+	clock := clock.RealClock{}
 	pricingProvider := pricing.NewProvider(ctx, azureEnv, pricingAPI, region, make(chan struct{}))
 	kubernetesVersionProvider := kubernetesversion.NewKubernetesVersionProvider(region, env.KubernetesInterface, kubernetesVersionCache, aksManagedClustersAPI)
-	imageFamilyProvider := imagefamily.NewProvider(communityImageVersionsAPI, region, subscription, nodeImageVersionsAPI, nodeImagesCache)
-	quotaProvider := quota.NewProvider(usageAPI, quotaCategoryVMFamilyMappingAPI, region)
+	imageFamilyProvider := imagefamily.NewProvider(communityImageVersionsAPI, region, subscription, nodeImageVersionsAPI, nodeImagesCache, clock)
+	quotaProvider := quota.NewProvider(usageAPI, quotaCategoryVMFamilyMappingAPI, region, clock)
 	instanceTypesProvider := instancetype.NewDefaultProvider(
 		region,
 		instanceTypeCache,
 		skusAPI,
 		pricingProvider,
 		unavailableOfferingsCache,
-		quotaProvider)
+		quotaProvider,
+		clock)
 	imageFamilyResolver := imagefamily.NewDefaultResolver(env.Client, imageFamilyProvider, instanceTypesProvider, nodeBootstrappingAPI)
 	networkSecurityGroupProvider := networksecuritygroup.NewProvider(
 		networkSecurityGroupAPI,
@@ -279,6 +282,7 @@ func NewRegionalEnvironment(ctx context.Context, env *coretest.Environment, regi
 		testOptions.ProvisionMode,
 		testOptions.DiskEncryptionSetID,
 		azureEnv,
+		quotaProvider,
 	)
 
 	if testOptions.IsAKSMachineAPIMode() && testOptions.AKSMachinesPoolName != "" {
@@ -319,6 +323,7 @@ func NewRegionalEnvironment(ctx context.Context, env *coretest.Environment, regi
 		region,
 		batchCreationEnabled,
 		aksMachineCache,
+		quotaProvider,
 	)
 
 	store := nodeoverlay.NewInstanceTypeStore()

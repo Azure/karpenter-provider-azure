@@ -35,9 +35,11 @@ import (
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/legacyrepair"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/termination/terminator"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/lifecycle"
+	"sigs.k8s.io/karpenter/pkg/metrics"
 	coreoptions "sigs.k8s.io/karpenter/pkg/operator/options"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -149,6 +151,13 @@ var _ = Describe("Spot Interruption", func() {
 		Expect(claim.Annotations).To(HaveKeyWithValue(karpv1.NodeClaimTerminationTimestampAnnotationKey, deadline.Format(time.RFC3339)))
 		Expect(claim.DeletionTimestamp.IsZero()).To(BeFalse())
 		Expect(tracked.operations).To(Equal([]string{"patch", "delete"}))
+		ExpectMetricCounterValue(metrics.NodeClaimsDisruptedTotal, 1, map[string]string{
+			metrics.ReasonLabel:              "spot_interruption",
+			metrics.NodePoolLabel:            pool.Name,
+			metrics.CapacityTypeLabel:        karpv1.CapacityTypeSpot,
+			metrics.ConsolidationPolicyLabel: "",
+			metrics.TerminationModeLabel:     metrics.TerminationModeGraceful,
+		})
 	}, Entry("normal", 30*time.Second), Entry("short", 5*time.Second), Entry("expired", -time.Minute))
 
 	DescribeTable("cleans up positively identified Preempt without usable remaining notice", func(message, warning string) {
@@ -444,16 +453,17 @@ var _ = Describe("Spot Interruption", func() {
 		})
 		ExpectApplied(ctx, env.Client, pool, claim, node, pod)
 		ExpectObjectReconciled(ctx, env.Client, controller, node)
-		ExpectObjectReconciled(ctx, env.Client, health.NewController(env.Client, provider, env.Clock, recorder), node)
+		ExpectObjectReconciled(ctx, env.Client, legacyrepair.NewController(env.Client, provider, env.Clock, recorder), node)
 
-		lifecycleController := lifecycle.NewController(env.Clock, env.Client, provider, recorder, nil, nil)
+		lifecycleController := lifecycle.NewController(env.Clock, env.Client, provider, recorder, nil, nil, nil)
 		ExpectObjectReconciled(ctx, env.Client, lifecycleController, claim)
 		Expect(ExpectExists(ctx, env.Client, claim).Annotations).To(HaveKeyWithValue(karpv1.NodeClaimTerminationTimestampAnnotationKey, expectedDeadline.Format(time.RFC3339)))
 		Expect(ExpectExists(ctx, env.Client, node).DeletionTimestamp.IsZero()).To(BeFalse())
 		env.Clock.Step(elapsed)
-		queue := terminator.NewQueue(env.Client, recorder)
+		queue := terminator.NewQueue(env.Clock, env.Client, recorder)
 		terminationController := termination.NewController(env.Clock, env.Client, provider, terminator.NewTerminator(env.Clock, env.Client, queue, recorder), recorder)
 		ExpectObjectReconciled(ctx, env.Client, terminationController, node)
+		ExpectObjectReconciled(ctx, env.Client, queue, pod)
 
 		pod = ExpectExists(ctx, env.Client, pod)
 		Expect(pod.DeletionGracePeriodSeconds).ToNot(BeNil())
@@ -474,9 +484,35 @@ var _ = Describe("Spot Interruption", func() {
 
 	It("retains exactly the non-Spot repair policies", func() {
 		Expect(provider.RepairPolicies()).To(ConsistOf(
-			corecloudprovider.RepairPolicy{ConditionType: corev1.NodeReady, ConditionStatus: corev1.ConditionFalse, TolerationDuration: 10 * time.Minute},
-			corecloudprovider.RepairPolicy{ConditionType: corev1.NodeReady, ConditionStatus: corev1.ConditionUnknown, TolerationDuration: 10 * time.Minute},
-			corecloudprovider.RepairPolicy{ConditionType: "kubernetes.azure.com/NodeHealthy", ConditionStatus: corev1.ConditionFalse},
+			corecloudprovider.RepairPolicy{
+				ConditionType:          corev1.NodeReady,
+				ConditionStatus:        corev1.ConditionFalse,
+				TolerationDuration:     10 * time.Minute,
+				TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+				Action:                 corecloudprovider.ReplaceNode,
+			},
+			corecloudprovider.RepairPolicy{
+				ConditionType:          corev1.NodeReady,
+				ConditionStatus:        corev1.ConditionUnknown,
+				ReasonRegex:            ".*",
+				TolerationDuration:     10 * time.Minute,
+				TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+				Action:                 corecloudprovider.ReplaceNode,
+			},
+			corecloudprovider.RepairPolicy{
+				ConditionType:          "kubernetes.azure.com/NodeHealthy",
+				ConditionStatus:        corev1.ConditionFalse,
+				ReasonRegex:            ".*",
+				TolerationDuration:     0,
+				TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+				Action:                 corecloudprovider.ReplaceNode,
+			},
+		))
+		legacyProvider := cloudprovider.New(nil, nil, nil, nil, nil, nil, nil, true)
+		Expect(legacyProvider.RepairPolicies()).To(ConsistOf(
+			corecloudprovider.RepairPolicy{ConditionType: corev1.NodeReady, ConditionStatus: corev1.ConditionFalse, TolerationDuration: 10 * time.Minute, Action: corecloudprovider.ReplaceNode},
+			corecloudprovider.RepairPolicy{ConditionType: corev1.NodeReady, ConditionStatus: corev1.ConditionUnknown, TolerationDuration: 10 * time.Minute, Action: corecloudprovider.ReplaceNode},
+			corecloudprovider.RepairPolicy{ConditionType: "kubernetes.azure.com/NodeHealthy", ConditionStatus: corev1.ConditionFalse, Action: corecloudprovider.ReplaceNode},
 		))
 		Expect(cloudprovider.SpotConditionPreemptionScheduled).To(Equal(string(interruption.ConditionTypePreemptionScheduled)))
 	})
@@ -485,18 +521,41 @@ var _ = Describe("Spot Interruption", func() {
 		setNotice(node, message)
 		ExpectApplied(ctx, env.Client, pool, claim, node)
 		env.Clock.Step(time.Hour)
-		healthController := health.NewController(tracked, provider, env.Clock, recorder)
+		legacyProvider := cloudprovider.New(nil, nil, nil, nil, nil, nil, nil, true)
+		healthController := legacyrepair.NewController(tracked, legacyProvider, env.Clock, recorder)
 		ExpectObjectReconciled(ctx, env.Client, healthController, node)
 		Expect(tracked.operations).To(BeEmpty())
+
+		repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
+			FeatureGates:     coretest.FeatureGates{NodeRepair: lo.ToPtr(true)},
+			LegacyNodeRepair: lo.ToPtr(false),
+		}))
+		matcher, err := health.NewRepairPolicyMatcher(repairCtx, provider)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(matcher.Match(node)).To(BeEmpty())
 	}, Entry("advisory", "SpotRebalanceRecommendation Advisory:"), Entry("Preempt", "Preempt Scheduled: Sat, 01 Aug 2026 12:00:30 GMT."))
 
 	DescribeTable("retains ordinary health repair even with an advisory", func(conditionType corev1.NodeConditionType, conditionStatus corev1.ConditionStatus) {
 		setNotice(node, "SpotRebalanceRecommendation Advisory:")
 		node.Status.Conditions[1] = corev1.NodeCondition{
-			Type: conditionType, Status: conditionStatus, LastTransitionTime: metav1.NewTime(env.Clock.Now().Add(-11 * time.Minute)),
+			Type: conditionType, Status: conditionStatus, LastTransitionTime: metav1.NewTime(env.Clock.Now()),
 		}
 		ExpectApplied(ctx, env.Client, pool, claim, node)
-		ExpectObjectReconciled(ctx, env.Client, health.NewController(env.Client, provider, env.Clock, recorder), node)
+		node = ExpectExists(ctx, env.Client, node)
+		env.Clock.SetTime(node.CreationTimestamp.Time.UTC().Add(11 * time.Minute))
+
+		repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
+			FeatureGates:     coretest.FeatureGates{NodeRepair: lo.ToPtr(true)},
+			LegacyNodeRepair: lo.ToPtr(false),
+		}))
+		matcher, err := health.NewRepairPolicyMatcher(repairCtx, provider)
+		Expect(err).ToNot(HaveOccurred())
+		result := health.Resolve(matcher.Match(node), env.Clock.Now(), time.Time{})
+		Expect(result.Action).To(Equal(corecloudprovider.ReplaceNode))
+		Expect(result.Condition).To(Equal(conditionType))
+
+		legacyProvider := cloudprovider.New(nil, nil, nil, nil, nil, nil, nil, true)
+		ExpectObjectReconciled(ctx, env.Client, legacyrepair.NewController(env.Client, legacyProvider, env.Clock, recorder), node)
 		claim = ExpectExists(ctx, env.Client, claim)
 		Expect(claim.DeletionTimestamp.IsZero()).To(BeFalse())
 		Expect(claim.Annotations).To(HaveKeyWithValue(karpv1.NodeClaimTerminationTimestampAnnotationKey, env.Clock.Now().Format(time.RFC3339)))
