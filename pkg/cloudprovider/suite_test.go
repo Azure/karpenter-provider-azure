@@ -42,10 +42,12 @@ import (
 	karpv1alpha1 "sigs.k8s.io/karpenter/pkg/apis/v1alpha1"
 	corecloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/capacitybuffer"
+	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -358,7 +360,7 @@ var _ = Describe("CloudProvider", func() {
 			Expect(corecloudprovider.IsNodeRebootNotImplementedError(err)).To(BeTrue())
 		})
 
-		DescribeTable("should preserve repair tolerations and forceful drain bounds", func(conditionType v1.NodeConditionType, conditionStatus v1.ConditionStatus, toleration time.Duration) {
+		DescribeTable("should preserve repair tolerations and apply the policy drain bound", func(conditionType v1.NodeConditionType, conditionStatus v1.ConditionStatus, toleration, drainBound time.Duration) {
 			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
 				FeatureGates:     coretest.FeatureGates{NodeRepair: lo.ToPtr(true)},
 				LegacyNodeRepair: lo.ToPtr(false),
@@ -391,15 +393,78 @@ var _ = Describe("CloudProvider", func() {
 			result := health.Resolve(matches, now.Add(toleration), time.Time{})
 			Expect(result.Action).To(Equal(corecloudprovider.ReplaceNode))
 			Expect(result.Condition).To(Equal(conditionType))
-			Expect(result.TerminationGracePeriod).To(Equal(lo.ToPtr(time.Duration(0))))
+			Expect(result.TerminationGracePeriod).To(Equal(lo.ToPtr(drainBound)))
 
 			node.Status.Conditions[0].Status = lo.Ternary(conditionStatus == v1.ConditionTrue, v1.ConditionFalse, v1.ConditionTrue)
 			Expect(matcher.Match(node)).To(BeEmpty())
 		},
-			Entry("NodeReady=False", v1.NodeReady, v1.ConditionFalse, 10*time.Minute),
-			Entry("NodeReady=Unknown", v1.NodeReady, v1.ConditionUnknown, 10*time.Minute),
-			Entry("NodeHealthy=False", v1.NodeConditionType("kubernetes.azure.com/NodeHealthy"), v1.ConditionFalse, time.Duration(0)),
-			Entry("PreemptionScheduled=True", v1.NodeConditionType(SpotConditionPreemptionScheduled), v1.ConditionTrue, time.Duration(0)),
+			Entry("NodeReady=False", v1.NodeReady, v1.ConditionFalse, 10*time.Minute, time.Duration(0)),
+			Entry("NodeReady=Unknown", v1.NodeReady, v1.ConditionUnknown, 10*time.Minute, time.Duration(0)),
+			Entry("NodeHealthy=False", v1.NodeConditionType("kubernetes.azure.com/NodeHealthy"), v1.ConditionFalse, time.Duration(0), time.Duration(0)),
+			Entry("PreemptionScheduled=True", v1.NodeConditionType(SpotConditionPreemptionScheduled), v1.ConditionTrue, time.Duration(0), time.Minute),
+		)
+
+		DescribeTable("should hand the Spot drain bound to the replacement queue", func(existingDeadline, replacementFails bool) {
+			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
+				FeatureGates: coretest.FeatureGates{NodeRepair: lo.ToPtr(true)}, LegacyNodeRepair: lo.ToPtr(false),
+			}))
+			provider := New(nil, nil, nil, nil, nil, nil, nil, budgetAwareRepairMode)
+			matcher, err := health.NewRepairPolicyMatcher(repairCtx, provider)
+			Expect(err).NotTo(HaveOccurred())
+			clk := clock.NewFakeClock(time.Now().UTC().Truncate(time.Second))
+			source, node := coretest.NodeClaimAndNode(karpv1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Finalizers: []string{karpv1.TerminationFinalizer}},
+			})
+			deadline := clk.Now().Add(50 * time.Second)
+			if existingDeadline {
+				source.Annotations = map[string]string{karpv1.NodeClaimTerminationTimestampAnnotationKey: deadline.Format(time.RFC3339)}
+			}
+			node.Status.Conditions = []v1.NodeCondition{{Type: SpotConditionPreemptionScheduled, Status: v1.ConditionTrue}}
+			bound := health.Resolve(matcher.Match(node), clk.Now(), time.Time{}).TerminationGracePeriod
+			Expect(bound).To(Equal(lo.ToPtr(time.Minute)))
+			repairCluster := state.NewCluster(clk, env.Client, provider, state.WithRepairPolicyMatcher(matcher))
+			repairRecorder := coretest.NewEventRecorder()
+			queue := disruption.NewQueue(env.Client, repairRecorder, repairCluster, clk, nil)
+			replacement := coretest.NodeClaim(karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Finalizers: []string{karpv1.TerminationFinalizer}}})
+			pod := coretest.Pod(coretest.PodOptions{NodeName: node.Name, TerminationGracePeriodSeconds: lo.ToPtr[int64](30)})
+			ExpectApplied(repairCtx, env.Client, source, node, replacement, pod)
+			command := &disruption.Command{
+				Method:            disruption.NewRepair(disruption.MakeConsolidation(clk, repairCluster, env.Client, nil, provider, repairRecorder, queue)),
+				CreationTimestamp: clk.Now(),
+				Candidates:        []*disruption.Candidate{{StateNode: &state.StateNode{Node: node, NodeClaim: source}, NodePool: nodePool, TerminationGracePeriod: bound}},
+				Replacements:      []*disruption.Replacement{{Name: replacement.Name, NodeClaim: &pscheduling.NodeClaim{NodeClaimTemplate: *pscheduling.NewNodeClaimTemplate(nodePool)}}},
+			}
+			queue.ProviderIDToCommand[source.Status.ProviderID] = command
+			ExpectObjectReconciled(repairCtx, env.Client, queue, source)
+			Expect(ExpectExists(repairCtx, env.Client, source).DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(ExpectExists(repairCtx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
+			if !existingDeadline {
+				Expect(ExpectExists(repairCtx, env.Client, source).Annotations).NotTo(HaveKey(karpv1.NodeClaimTerminationTimestampAnnotationKey))
+			}
+			clk.Step(40 * time.Second)
+			if replacementFails {
+				ExpectFinalizersRemoved(repairCtx, env.Client, replacement)
+				ExpectDeleted(repairCtx, env.Client, replacement)
+				ExpectObjectReconciled(repairCtx, env.Client, queue, source)
+				Expect(queue.IsEmpty()).To(BeTrue())
+				Expect(ExpectExists(repairCtx, env.Client, source).DeletionTimestamp.IsZero()).To(BeTrue())
+				Expect(ExpectExists(repairCtx, env.Client, pod).DeletionTimestamp.IsZero()).To(BeTrue())
+				return
+			}
+			replacement = ExpectExists(repairCtx, env.Client, replacement)
+			replacement.StatusConditions().SetTrue(karpv1.ConditionTypeInitialized)
+			Expect(env.Client.Status().Update(repairCtx, replacement)).To(Succeed())
+			ExpectObjectReconciled(repairCtx, env.Client, queue, source)
+			stored := ExpectExists(repairCtx, env.Client, source)
+			Expect(stored.DeletionTimestamp.IsZero()).To(BeFalse())
+			if !existingDeadline {
+				deadline = clk.Now().Add(time.Minute)
+			}
+			Expect(stored.Annotations[karpv1.NodeClaimTerminationTimestampAnnotationKey]).To(Equal(deadline.Format(time.RFC3339)))
+		},
+			Entry("starts the minute after initialization", false, false),
+			Entry("preserves an earlier deadline", true, false),
+			Entry("keeps workloads when replacement fails", false, true),
 		)
 
 		It("should select the legacy policy set explicitly", func() {

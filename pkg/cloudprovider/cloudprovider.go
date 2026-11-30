@@ -608,7 +608,7 @@ func legacyRepairPolicies() []cloudprovider.RepairPolicy {
 }
 
 func budgetAwareRepairPolicies() []cloudprovider.RepairPolicy {
-	// Start with legacy eligibility and forceful drains; policy changes remain opt-in future work.
+	// Preserve legacy eligibility; Spot repair permits a bounded drain after replacement.
 	// Possible per-reason extensions, only after validating Azure signals:
 	//   TerminationGracePeriod: lo.ToPtr(5 * time.Minute), // bounded drain for a responsive node
 	//   Priority:               50,                     // higher urgency, not a budget bypass
@@ -646,12 +646,14 @@ func budgetAwareRepairPolicies() []cloudprovider.RepairPolicy {
 		// is ~30s, so toleration is 0 — we want repair to become eligible immediately
 		// rather than waiting for the NodeReady=Unknown 10-minute backstop.
 		// Budgets and replacement initialization can still delay termination.
+		// The minute starts after required replacements initialize, not at notification.
+		// Azure may reclaim the VM sooner; this policy does not preserve a Preempt deadline.
 		{
 			ConditionType:          SpotConditionPreemptionScheduled,
 			ConditionStatus:        corev1.ConditionTrue,
 			ReasonRegex:            ".*",
 			TolerationDuration:     0,
-			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
+			TerminationGracePeriod: lo.ToPtr(time.Minute),
 			Action:                 cloudprovider.ReplaceNode,
 		},
 	}
