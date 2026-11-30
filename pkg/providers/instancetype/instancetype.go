@@ -119,7 +119,7 @@ func newInstanceType(
 			SystemReserved: SystemReservedResources(
 				params.LocalDNSEnabled && localdns.SKUMeetsFloor(lo.Must(sku.VCPU()), totalMemoryMiB),
 				enableNodeHardening,
-				managedGPUCount(sku, params.GPUMode),
+				managedGPUCount(sku, params.GPUMode, params.ManagedGPUEnabled),
 			),
 			EvictionThreshold: EvictionThreshold(
 				totalMemoryMiB,
@@ -305,8 +305,8 @@ func gpuTotalCount(sku *skewer.SKU) *resource.Quantity {
 	return resources.Quantity(fmt.Sprint(count))
 }
 
-func managedGPUCount(sku *skewer.SKU, gpuMode v1beta1.GPUMode) int64 {
-	if gpuMode != v1beta1.GPUModeDriver || !utils.IsNvidiaEnabledSKU(sku.GetName()) {
+func managedGPUCount(sku *skewer.SKU, gpuMode v1beta1.GPUMode, managedGPUEnabled bool) int64 {
+	if !managedGPUEnabled || gpuMode != v1beta1.GPUModeDriver || !utils.IsNvidiaEnabledSKU(sku.GetName()) {
 		return 0
 	}
 	count, err := sku.GPU()

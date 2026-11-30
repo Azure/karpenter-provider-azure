@@ -128,6 +128,53 @@ func TestInstanceTypeMemoryReservations(t *testing.T) {
 	}
 }
 
+func TestNodeHardeningMemoryValidation(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		memoryGiB   string
+		imageFamily string
+		enabled     bool
+		wantReason  string
+	}{
+		{name: "2 GiB", memoryGiB: "2", enabled: true, wantReason: `instance type "Standard_Test" has 2 GiB`},
+		{name: "4 GiB", memoryGiB: "4", enabled: true, wantReason: `instance type "Standard_Test" has 4 GiB`},
+		{name: "7 GiB", memoryGiB: "7", enabled: true, wantReason: `instance type "Standard_Test" has 7 GiB`},
+		{name: "just below 8 GiB", memoryGiB: "7.999", enabled: true, wantReason: `instance type "Standard_Test" has 7.999 GiB`},
+		{name: "exactly 8 GiB", memoryGiB: "8", enabled: true},
+		{name: "16 GiB", memoryGiB: "16", enabled: true},
+		{name: "missing memory", enabled: true, wantReason: "reading memory for node hardening"},
+		{name: "invalid memory", memoryGiB: "invalid", enabled: true, wantReason: "reading memory for node hardening"},
+		{name: "hardening disabled", memoryGiB: "4"},
+		{name: "Windows is unchanged", memoryGiB: "4", imageFamily: v1beta1.Windows2022ImageFamily, enabled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g := NewWithT(t)
+			sku := skewer.SKU(compute.ResourceSku{
+				Name: lo.ToPtr("Standard_Test"),
+				Capabilities: &[]compute.ResourceSkuCapabilities{
+					{Name: lo.ToPtr("MemoryGB"), Value: lo.ToPtr(test.memoryGiB)},
+				},
+			})
+			imageFamily := test.imageFamily
+			if imageFamily == "" {
+				imageFamily = v1beta1.Ubuntu2204ImageFamily
+			}
+			err := validateNodeHardeningMemory(&sku, &instanceTypeParameters{
+				ImageFamily:          imageFamily,
+				NodeHardeningEnabled: test.enabled,
+			})
+			if test.wantReason == "" {
+				g.Expect(err).ToNot(HaveOccurred())
+			} else {
+				g.Expect(err).To(MatchError(ContainSubstring(test.wantReason)))
+				if test.memoryGiB != "" && test.memoryGiB != "invalid" {
+					g.Expect(err).To(MatchError(ContainSubstring("node hardening requires at least 8 GiB of memory")))
+				}
+			}
+		})
+	}
+}
+
 func TestInstanceTypeLocalDNSReservations(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -273,6 +320,36 @@ func TestManagedGPUSystemReservedMemoryMiB(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(managedGPUSystemReservedMemoryMiB(1)).To(Equal(int64(576)))
 	g.Expect(managedGPUSystemReservedMemoryMiB(8)).To(Equal(int64(832)))
+}
+
+func TestManagedGPUCount(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		skuName   string
+		gpuCount  string
+		gpuMode   v1beta1.GPUMode
+		managed   bool
+		wantCount int64
+	}{
+		{name: "unmanaged NVIDIA", skuName: "Standard_NC16as_T4_v3", gpuCount: "1", gpuMode: v1beta1.GPUModeDriver},
+		{name: "managed NVIDIA", skuName: "Standard_NC16as_T4_v3", gpuCount: "1", gpuMode: v1beta1.GPUModeDriver, managed: true, wantCount: 1},
+		{name: "eight managed NVIDIA GPUs", skuName: "Standard_ND96asr_v4", gpuCount: "8", gpuMode: v1beta1.GPUModeDriver, managed: true, wantCount: 8},
+		{name: "driver disabled", skuName: "Standard_NC16as_T4_v3", gpuCount: "1", gpuMode: v1beta1.GPUModeNone, managed: true},
+		{name: "non-GPU SKU", skuName: "Standard_D2s_v3", gpuMode: v1beta1.GPUModeDriver, managed: true},
+		{name: "AMD GPU", skuName: "Standard_NV4ads_V710_v5", gpuCount: "1", gpuMode: v1beta1.GPUModeDriver, managed: true},
+		{name: "missing GPU count", skuName: "Standard_NC16as_T4_v3", gpuMode: v1beta1.GPUModeDriver, managed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g := NewWithT(t)
+			sku := skewer.SKU(compute.ResourceSku{
+				Name: lo.ToPtr(test.skuName),
+				Capabilities: &[]compute.ResourceSkuCapabilities{
+					{Name: lo.ToPtr("GPUs"), Value: lo.ToPtr(test.gpuCount)},
+				},
+			})
+			g.Expect(managedGPUCount(&sku, test.gpuMode, test.managed)).To(Equal(test.wantCount))
+		})
+	}
 }
 
 func TestSystemReservedResourcesDisabledPreservesLegacyValues(t *testing.T) {

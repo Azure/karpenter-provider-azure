@@ -33,6 +33,7 @@ import (
 
 	"github.com/patrickmn/go-cache"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -56,6 +57,7 @@ import (
 const (
 	InstanceTypesCacheTTL      = 23 * time.Hour
 	skuRetirementHorizonMonths = 6
+	nodeHardeningMinMemoryGiB  = 8
 )
 
 const (
@@ -81,6 +83,8 @@ type instanceTypeParameters struct {
 	EncryptionAtHost         bool
 	TrustedLaunch            bool
 	GPUMode                  v1beta1.GPUMode
+	ManagedGPUEnabled        bool
+	NodeHardeningEnabled     bool
 	ArtifactStreamingEnabled bool
 	FIPSMode                 v1beta1.FIPSMode
 	LocalDNSRequired         bool
@@ -193,6 +197,8 @@ func (p *DefaultProvider) List(
 		EncryptionAtHost:         nodeClass.GetEncryptionAtHost(),
 		TrustedLaunch:            nodeClass.IsTrustedLaunchEnabled(),
 		GPUMode:                  nodeClass.GetGPUMode(),
+		ManagedGPUEnabled:        nodeClass.IsManagedGPUEnabled(),
+		NodeHardeningEnabled:     opts.ShouldUseNodeHardening(),
 		ArtifactStreamingEnabled: nodeClass.IsArtifactStreamingExplicitlyEnabled(),
 		// Windows2025 is effectively FIPS-on even when fipsMode is unset, so key off the
 		// effective value rather than the raw spec field.
@@ -223,7 +229,8 @@ func (p *DefaultProvider) List(
 	if item, ok := p.instanceTypesCache.Get(key); ok {
 		cached = item.(*cachedInstanceTypes)
 	} else {
-		cached = &cachedInstanceTypes{base: p.buildInstanceTypes(ctx, instanceTypeParams)}
+		buildCtx := log.IntoContext(ctx, log.FromContext(ctx).WithValues("AKSNodeClass", klog.KObj(nodeClass)))
+		cached = &cachedInstanceTypes{base: p.buildInstanceTypes(buildCtx, instanceTypeParams)}
 		p.instanceTypesCache.SetDefault(key, cached)
 	}
 	// If quota hasn't changed, return the cached data
@@ -303,7 +310,7 @@ func (p *DefaultProvider) buildInstanceTypes(ctx context.Context, params *instan
 		if len(instanceType.Offerings) == 0 {
 			continue
 		}
-		if !p.isInstanceTypeSupportedByFilters(sku, architecture, params) {
+		if !p.isInstanceTypeSupportedByFilters(ctx, sku, architecture, params) {
 			continue
 		}
 		result = append(result, instanceType)
@@ -555,7 +562,11 @@ func (p *DefaultProvider) createOfferings(sku *skewer.SKU, offeringZones sets.Se
 
 // isInstanceTypeSupportedByFilters consolidates all per-NodeClass instance type
 // filters into a single call to keep the List() method's cyclomatic complexity low.
-func (p *DefaultProvider) isInstanceTypeSupportedByFilters(sku *skewer.SKU, architecture string, params *instanceTypeParameters) bool {
+func (p *DefaultProvider) isInstanceTypeSupportedByFilters(ctx context.Context, sku *skewer.SKU, architecture string, params *instanceTypeParameters) bool {
+	if err := validateNodeHardeningMemory(sku, params); err != nil {
+		log.FromContext(ctx).V(1).Info("excluding instance type", "vmSize", sku.GetName(), "reason", err.Error())
+		return false
+	}
 	return isArchitectureSupportedByImageFamily(architecture, params.ImageFamily) &&
 		p.isInstanceTypeSupportedByImageFamily(sku.GetName(), params.ImageFamily) &&
 		p.isInstanceTypeSupportedByEncryptionAtHost(sku, params) &&
@@ -564,6 +575,20 @@ func (p *DefaultProvider) isInstanceTypeSupportedByFilters(sku *skewer.SKU, arch
 		p.isInstanceTypeSupportedByArtifactStreaming(architecture, params) &&
 		p.isInstanceTypeSupportedByTrustedLaunch(sku, params) &&
 		p.isInstanceTypeSupportedByKata(sku, architecture, params)
+}
+
+func validateNodeHardeningMemory(sku *skewer.SKU, params *instanceTypeParameters) error {
+	if !params.NodeHardeningEnabled || v1beta1.IsWindowsImageFamily(params.ImageFamily) {
+		return nil
+	}
+	memoryGiB, err := sku.Memory()
+	if err != nil {
+		return fmt.Errorf("reading memory for node hardening, %w", err)
+	}
+	if memoryGiB >= nodeHardeningMinMemoryGiB {
+		return nil
+	}
+	return fmt.Errorf("node hardening requires at least %d GiB of memory, instance type %q has %g GiB", nodeHardeningMinMemoryGiB, sku.GetName(), memoryGiB)
 }
 
 func isArchitectureSupportedByImageFamily(architecture, imageFamily string) bool {
