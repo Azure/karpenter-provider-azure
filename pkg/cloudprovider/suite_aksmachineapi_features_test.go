@@ -194,6 +194,13 @@ var _ = Describe("CloudProvider", func() {
 
 					DescribeTable("should provision the exact Ubuntu image and wire OS SKU from pending pod pressure",
 						func(family, kubernetesVersion, instanceType, definition string, osSKU armcontainerservice.OSSKU) {
+							envKubernetesVersion := lo.Must(semver.ParseTolerant(lo.Must(env.KubernetesInterface.Discovery().ServerVersion()).String()))
+							if family == v1beta1.Ubuntu2404ImageFamily && envKubernetesVersion.LT(semver.MustParse("1.32.0")) {
+								Skip(fmt.Sprintf("Ubuntu2404 requires Kubernetes >= 1.32; envtest is %s", envKubernetesVersion))
+							}
+							if family == v1beta1.Ubuntu2204ImageFamily && !envKubernetesVersion.LT(semver.MustParse("1.37.0")) {
+								Skip(fmt.Sprintf("Ubuntu2204 requires Kubernetes < 1.37; envtest is %s", envKubernetesVersion))
+							}
 							nodeClass.Spec.ImageFamily = lo.ToPtr(family)
 							gpu := instanceType == "Standard_NCC40ads_H100_v5"
 							confidential := instanceType != "Standard_D2_v5"
