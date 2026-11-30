@@ -307,8 +307,8 @@ func recommendationsFromChoices(responseID string, choices []*armrecommender.SKU
 	return result, nil
 }
 
-// supplementRecommendations adds requested offerings with positive capacity limits that are absent
-// from all placement choices.
+// supplementRecommendations adds missing requested offerings for the first two input SKUs
+// with positive capacity limits in requested zones and matching the requested capacity type.
 // Ideally, this function never does anything as we expect the SKU Split API to do this automatically.
 // TODO: Remove this once we're confident the SKU split API is behaving correctly.
 func supplementRecommendations(
@@ -322,25 +322,30 @@ func supplementRecommendations(
 	for rank, vmSize := range input.VMSizes {
 		ranks[vmSize] = rank
 	}
-	requestedZones := sets.New(input.Zones...)
-	if len(input.Zones) == 0 {
-		requestedZones.Insert("")
+	// Turn all capacity limits into available SKUs (recommendation format)
+	available, err := recommendationsFromCapacityLimits(responseID, input, capacityLimits)
+	if err != nil {
+		return nil, err
 	}
+	availableSKUs := sets.New(lo.Map(available, func(recommendation Recommendation, _ int) string {
+		return recommendation.VMSize
+	})...)
+	rankedAvailableSKUs := lo.Filter(input.VMSizes, func(vmSize string, _ int) bool {
+		return availableSKUs.Has(vmSize)
+	})
+	// Only supplement with the top 2 available SKUs based on the input ranking.
+	// We don't supplement with more than 2 because it's expected than the SKU split API
+	// omits lower priority splits if the higher priority ones are available, and we don't
+	// want to end up augmenting the returned splits with 5+ additional SKUs when we already have
+	// the top 2 available.
+	supplementalSKUs := sets.New(rankedAvailableSKUs[:min(2, len(rankedAvailableSKUs))]...)
 	seen := sets.New(lo.Map(recommendations, func(recommendation Recommendation, _ int) recommendationKey {
 		return recommendation.key()
 	})...)
 
 	var additions []Recommendation
-	for _, limit := range capacityLimits {
-		recommendation, err := recommendationFromCapacityLimit(limit)
-		if err != nil {
-			return nil, fmt.Errorf("SKU Mix Placement response ID: %s: %w", responseID, err)
-		}
-		recommendation.ID = responseID
-		if lo.FromPtr(limit.Limit) == 0 || recommendation.CapacityType != input.CapacityType || !requestedZones.Has(recommendation.Zone) {
-			continue
-		}
-		if _, ok := ranks[recommendation.VMSize]; !ok {
+	for _, recommendation := range available {
+		if !supplementalSKUs.Has(recommendation.VMSize) {
 			continue
 		}
 		if seen.Has(recommendation.key()) {
@@ -361,6 +366,29 @@ func supplementRecommendations(
 		"addedRecommendations", additions,
 	)
 	return result, nil
+}
+
+// recommendationsFromCapacityLimits validates capacity limits and converts positive limits matching
+// the requested capacity type and zones into candidates with the response ID. Regional requests match
+// an empty zone. SKU priority filtering is left to the caller; malformed limits return an error.
+func recommendationsFromCapacityLimits(responseID string, input *RankingInput, capacityLimits []*armrecommender.SKUMixPlacementCapacityLimit) ([]Recommendation, error) {
+	requestedZones := sets.New(input.Zones...)
+	if len(input.Zones) == 0 {
+		requestedZones.Insert("")
+	}
+	var recommendations []Recommendation
+	for _, limit := range capacityLimits {
+		recommendation, err := recommendationFromCapacityLimit(limit)
+		if err != nil {
+			return nil, fmt.Errorf("SKU Mix Placement response ID: %s: %w", responseID, err)
+		}
+		if lo.FromPtr(limit.Limit) == 0 || recommendation.CapacityType != input.CapacityType || !requestedZones.Has(recommendation.Zone) {
+			continue
+		}
+		recommendation.ID = responseID
+		recommendations = append(recommendations, recommendation)
+	}
+	return recommendations, nil
 }
 
 func recommendationFromCapacityLimit(limit *armrecommender.SKUMixPlacementCapacityLimit) (Recommendation, error) {

@@ -766,25 +766,30 @@ func TestGetRecommendations_SupplementsMissingZonesInSKUPriorityOrder(t *testing
 	))
 	unavailable := capacityLimit("Standard_B", "1", 0)
 	unavailable.Reason = to.Ptr(armrecommender.SKUMixPlacementCapacityLimitReasonSKUNotAvailable)
-	wrongPriority := capacityLimit("Standard_C", "1", 1)
+	wrongPriority := capacityLimit("Standard_B", "1", 1)
 	wrongPriority.Priority = to.Ptr(armrecommender.SKUMixPlacementPrioritySpot)
 	response.CapacityLimits = []*armrecommender.SKUMixPlacementCapacityLimit{
-		capacityLimit("Standard_B", "2", 1),
-		capacityLimit("Standard_A", "3", 1),
-		capacityLimit("Standard_A", "3", 1),
-		capacityLimit("Standard_A", "1", 5),
+		capacityLimit("Standard_B", "2", 1), // Among the first two SKUs with capacity; add the missing zone.
+		capacityLimit("Standard_A", "3", 1), // Among the first two SKUs with capacity; add the missing zone.
+		capacityLimit("Standard_A", "3", 1), // Duplicate limit must not produce a second recommendation.
+		capacityLimit("Standard_A", "1", 5), // Already in the split; preserve its original count.
+		capacityLimit("Standard_A", "2", 2),
+		capacityLimit("Standard_B", "3", 1),
+		capacityLimit("Standard_C", "3", 1),
 		unavailable,
 		capacityLimit("Standard_C", "2", 0),
+		capacityLimit("Standard_C", "1", 1), // Not among the first two SKUs with capacity; do not supplement.
 		wrongPriority,
 		capacityLimit("Standard_A", "4", 1),
 		capacityLimit("Standard_A", "", 1),
 		capacityLimit("Standard_D", "1", 1),
+		capacityLimit("Standard_E", "1", 1), // Not a requested SKU; do not supplement.
 	}
 	client := &fake.SKUMixPlacementScoresAPI{}
 	client.PostBehavior.Output.Set(response)
 	provider := capacityrecommendation.NewProvider(client, newCache(), "eastus")
 	input := capacityRecommendationInput()
-	input.VMSizes = []string{"Standard_A", "Standard_B", "Standard_C"}
+	input.VMSizes = []string{"Standard_A", "Standard_B", "Standard_C", "Standard_D"}
 	input.Zones = []string{"1", "2", "3"}
 	details, err := provider.GetRecommendations(t.Context(), input)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -833,6 +838,46 @@ func TestGetRecommendations_SupplementsRegionalSpotOfferings(t *testing.T) {
 	g.Expect(details.Recommendations).To(Equal([]capacityrecommendation.Recommendation{
 		{VMSize: "Standard_A", CapacityType: karpv1.CapacityTypeSpot, ID: "response-id"},
 		{VMSize: "Standard_B", CapacityType: karpv1.CapacityTypeSpot, ID: "response-id", Score: 9, Count: 1},
+	}))
+}
+
+func TestGetRecommendations_SupplementsCapacityAfterSkippingUnavailableHigherRankedSKUs(t *testing.T) {
+	t.Cleanup(resetSKUMixPlacementMetrics)
+	g := NewWithT(t)
+	regular := armrecommender.SKUMixPlacementPriorityRegular
+	response := placementResponse(placementChoice(9,
+		placementSplit("Standard_C", "1", regular, 1),
+		placementSplit("Standard_F", "2", regular, 1),
+	))
+	wrongPriority := capacityLimit("Standard_A", "1", 1)
+	wrongPriority.Priority = to.Ptr(armrecommender.SKUMixPlacementPrioritySpot)
+	response.CapacityLimits = []*armrecommender.SKUMixPlacementCapacityLimit{
+		capacityLimit("Standard_E", "2", 1),
+		capacityLimit("Standard_D", "2", 1),
+		capacityLimit("Standard_C", "2", 1),
+		capacityLimit("Standard_C", "1", 1),
+		capacityLimit("Standard_F", "2", 1),
+		capacityLimit("Standard_D", "1", 1),
+		capacityLimit("Standard_A", "1", 0),
+		wrongPriority,
+		capacityLimit("Standard_B", "3", 1),
+		capacityLimit("Standard_B", "", 1),
+	}
+	client := &fake.SKUMixPlacementScoresAPI{}
+	client.PostBehavior.Output.Set(response)
+	provider := capacityrecommendation.NewProvider(client, newCache(), "eastus")
+	input := capacityRecommendationInput()
+	input.VMSizes = []string{"Standard_A", "Standard_B", "Standard_C", "Standard_D", "Standard_E", "Standard_F"}
+	input.Zones = []string{"1", "2"}
+
+	details, err := provider.GetRecommendations(t.Context(), input)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(details.Recommendations).To(Equal([]capacityrecommendation.Recommendation{
+		recommendation("Standard_C", "1", "response-id", 9, 1),
+		recommendation("Standard_C", "2", "response-id", 0, 0),
+		recommendation("Standard_D", "2", "response-id", 0, 0),
+		recommendation("Standard_D", "1", "response-id", 0, 0),
+		recommendation("Standard_F", "2", "response-id", 9, 1),
 	}))
 }
 
