@@ -5,7 +5,7 @@ body:
   - type: input
     id: deployment-model
     attributes:
-      label: Deployment Model
+      label: Deployment model
       description: |
         See [deployment models](https://github.com/Azure/karpenter-provider-azure/blob/main/AGENTS.md#deployment-models). E.g., NAP, self-hosted, both, or reproduced in one but theoretically applicable to both, etc.
         For self-hosted, please specify Karpenter version.
@@ -15,29 +15,30 @@ body:
   - type: input
     id: provision-mode
     attributes:
-      label: Provisioning Mode
+      label: Provisioning mode
       description: |
         If known. More details in [provisioning modes](https://github.com/Azure/karpenter-provider-azure/blob/main/AGENTS.md#provisioning-modes). E.g., `aksscriptless`.
-      value: Not Sure
+      value: Unsure
 
   - type: input
     id: k8s-version
     attributes:
-      label: Kubernetes Version
+      label: Kubernetes version
       description: |
         If applicable. May get it from `kubectl version | grep Server`
+      value: v1.0.0
 
   - type: textarea
     id: steps-expected
     attributes:
-      label: Known Conditions or Steps to Reproduce the Problem, with Expected Behavior
+      label: Known conditions or steps to reproduce the problem, with expected behavior
       description: |
         Walk us through what should happen. This may be used to validate the solution.
 
   - type: textarea
     id: steps-actual
     attributes:
-      label: Known Conditions or Steps to Reproduce the Problem, with Actual Behavior
+      label: Known conditions or steps to reproduce the problem, with actual behavior
       description: |
         Contrast this with the above. You may include the evidence from your actual experience.
 
@@ -68,7 +69,7 @@ body:
   - type: textarea
     id: ai-uses
     attributes:
-      label: AI Uses
+      label: AI uses
       description: If applicable, specify how the issue author and AI have worked together to produce this issue.
 
   - type: checkboxes
