@@ -1,58 +1,86 @@
 name: Bug Report
-description: Report a bug in AKS Karpenter provider
+description: Report a bug in Azure Karpenter or Node Auto Provisioning (NAP)
 labels: bug
 body:
-  - type: textarea
-    id: version
+  - type: input
+    id: deployment-model
     attributes:
-      label: Version
+      label: Deployment Model
       description: |
-        https://github.com/Azure/karpenter-provider-azure/releases
-      value: |
-        <!-- helm ls -A --all -o json | jq '.[] | select(.name=="karpenter") | .app_version' -r -->
-        __Karpenter Version:__ v0.0.0
-        <!-- kubectl version | grep Server -->
-        __Kubernetes Version:__ v1.0.0
+        See [deployment models](https://github.com/Azure/karpenter-provider-azure/blob/main/AGENTS.md#deployment-models). E.g., NAP, self-hosted, both, or reproduced in one but theoretically applicable to both, etc.
+        For self-hosted, please specify Karpenter version.
     validations:
       required: true
 
-  - type: textarea
-    id: expected
+  - type: input
+    id: provision-mode
     attributes:
-      label: Expected Behavior
+      label: Provisioning Mode
       description: |
-        Briefly describe what you expected to happen
-    validations:
-      required: true
+        If known. More details in [provisioning modes](https://github.com/Azure/karpenter-provider-azure/blob/main/AGENTS.md#provisioning-modes). E.g., `aksscriptless`.
+      value: Not Sure
 
-  - type: textarea
-    id: actual
+  - type: input
+    id: k8s-version
     attributes:
-      label: Actual Behavior
+      label: Kubernetes Version
       description: |
-        Briefly describe what is actually happening
-    validations:
-      required: true
+        If applicable. May get it from `kubectl version | grep Server`
 
   - type: textarea
     id: steps
     attributes:
-      label: Steps to Reproduce the Problem
+      label: Known Conditions or Steps to Reproduce the Problem, with Expected Behavior
       description: |
-        How can a maintainer reproduce this issue (be detailed)?
-    validations:
-      required: true
+        Walk us through what should happen. This may be used to validate the solution.
 
   - type: textarea
-    id: specs-logs
+    id: steps
     attributes:
-      label: Resource Specs and Logs
+      label: Known Conditions or Steps to Reproduce the Problem, with Actual Behavior
       description: |
-        Include Provisioner spec(s), pod spec(s), and Karpenter controller logs when you experienced the bug
+        Contrast this with the above. You may include the evidence from your actual experience.
 
+  - type: input
+    id: exact-problem
+    attributes:
+      label: When the problem occurs, what exactly makes the user unhappy?
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: |
+        Describe the rationale. You may also analyze how well the example steps you provided cover all possibilities of encountering the problem. If known, you may analyze how the problem occurred through code/design references.
+
+        Please ensure enough context is provided. Not all readers have the same context and may take different amounts of time to understand the problem.
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: |
+        Include useful evidence for your claims not mentioned previously. E.g., custom resources, full pod specs, code references, or Karpenter controller logs when you experienced the bug.
+        
+        Note: issues without clear evidence may be deprioritized in triage.
         Tip: You can attach images or log files by clicking this area to highlight it and then dragging files in.
-    validations:
-      required: true
+
+  - type: textarea
+    id: ai-uses
+    attributes:
+      label: AI Uses
+      description: If applicable, specify how the issue author and AI have worked together to produce this issue.
+
+  - type: checkboxes
+    id: disclosure
+    attributes:
+      label: Disclosure
+      description: |
+        Every checkbox here can only be checked by humans, not AI.
+      options:
+        - label: I will either respond to review comments myself or indicate clearly that the response was submitted by AI.
+        - label: I am committed to following the [contribution guidelines](https://github.com/Azure/karpenter-provider-azure/blob/main/CONTRIBUTING.md).
+        - label: I have reviewed this issue myself, and have confidence in its quality.
 
   - type: textarea
     id: community-note
@@ -61,7 +89,7 @@ body:
       description: |
         Please keep this note for the community
       value: |
-        * Please vote on this issue by adding a 👍 [reaction](https://blog.github.com/2016-03-10-add-reactions-to-pull-requests-issues-and-comments/) to the original issue to help the community and maintainers prioritize this request
+        * Please vote on this issue by adding a 👍 reaction to the original issue to help the community and maintainers prioritize this request
         * Please do not leave "+1" or "me too" comments, they generate extra noise for issue followers and do not help prioritize the request
         * If you are interested in working on this issue or have submitted a pull request, please leave a comment
     validations:
