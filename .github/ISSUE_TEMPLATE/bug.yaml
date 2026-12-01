@@ -28,14 +28,14 @@ body:
         If applicable. May get it from `kubectl version | grep Server`
 
   - type: textarea
-    id: steps
+    id: steps-expected
     attributes:
       label: Known Conditions or Steps to Reproduce the Problem, with Expected Behavior
       description: |
         Walk us through what should happen. This may be used to validate the solution.
 
   - type: textarea
-    id: steps
+    id: steps-actual
     attributes:
       label: Known Conditions or Steps to Reproduce the Problem, with Actual Behavior
       description: |
