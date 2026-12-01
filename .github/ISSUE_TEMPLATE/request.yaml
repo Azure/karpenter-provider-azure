@@ -16,7 +16,7 @@ body:
     attributes:
       label: Why?
       description: |
-        Which exact part of this makes the user unhappy? What outcome are you trying to achieve? What if this is never built?
+        Which exact part of this makes the user happier? What outcome are you trying to achieve? What if this is never built?
         
         The more details you can provide, the better we'll be able to understand and solve the problem.
     validations:
