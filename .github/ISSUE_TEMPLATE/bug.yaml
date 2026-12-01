@@ -1,6 +1,8 @@
 name: Bug Report
 description: Report a bug in Azure Karpenter or Node Auto Provisioning (NAP)
-labels: bug
+type: Bug
+labels:
+  - meta/formatted
 body:
   - type: input
     id: deployment-model

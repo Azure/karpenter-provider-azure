@@ -1,6 +1,8 @@
 name: Feature Request
 description: Suggest a feature (or an improvement of any kind).
-labels: feature
+type: Feature
+labels:
+  - meta/formatted
 body:
   - type: textarea
     id: feature
