@@ -17,15 +17,18 @@ limitations under the License.
 package integration_test
 
 import (
+	"os"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
+	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -37,6 +40,20 @@ var _ = Describe("Trusted Launch", func() {
 		}
 		nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)
 		nodeClass.Spec.Security = &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}}
+		candidate := &options.Options{
+			ProvisionMode:                env.ProvisionMode,
+			UseSIG:                       true,
+			TestOnlyACLImageID:           os.Getenv("TEST_ONLY_ACL_IMAGE_ID"),
+			TestOnlyACLImageArchitecture: os.Getenv("TEST_ONLY_ACL_IMAGE_ARCHITECTURE"),
+			TestOnlyACLImageFIPSMode:     os.Getenv("TEST_ONLY_ACL_IMAGE_FIPS_MODE"),
+		}
+		Expect(candidate.ValidateTestOnlyACLImage()).To(Succeed())
+		if candidate.TestOnlyACLImageID != "" {
+			nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSMode(candidate.TestOnlyACLImageFIPSMode))
+			coretest.ReplaceRequirements(nodePool, karpv1.NodeSelectorRequirementWithMinValues{
+				Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{candidate.TestOnlyACLImageArchitecture},
+			})
+		}
 
 		deployment := coretest.Deployment(coretest.DeploymentOptions{Replicas: 1})
 		env.ExpectCreated(nodeClass, nodePool, deployment)
@@ -48,7 +65,13 @@ var _ = Describe("Trusted Launch", func() {
 		Expect(vm.Properties).ToNot(BeNil())
 		Expect(vm.Properties.StorageProfile).ToNot(BeNil())
 		Expect(vm.Properties.StorageProfile.ImageReference).ToNot(BeNil())
-		Expect(strings.ToLower(utils.ImageReferenceToString(vm.Properties.StorageProfile.ImageReference))).To(ContainSubstring("/images/aclgen2"))
+		imageID := utils.ImageReferenceToString(vm.Properties.StorageProfile.ImageReference)
+		if candidate.TestOnlyACLImageID != "" {
+			Expect(strings.EqualFold(imageID, candidate.TestOnlyACLImageID)).To(BeTrue(), "VM must use the exact CI candidate image")
+			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelArchStable, candidate.TestOnlyACLImageArchitecture))
+		} else {
+			Expect(strings.ToLower(imageID)).To(ContainSubstring("/images/aclgen2"))
+		}
 		Expect(vm.Properties.SecurityProfile).ToNot(BeNil())
 		Expect(vm.Properties.SecurityProfile.SecurityType).To(Equal(lo.ToPtr(armcompute.SecurityTypesTrustedLaunch)))
 		Expect(vm.Properties.SecurityProfile.UefiSettings).ToNot(BeNil())

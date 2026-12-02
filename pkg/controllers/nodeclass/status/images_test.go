@@ -21,7 +21,9 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
+	"github.com/Azure/karpenter-provider-azure/pkg/consts"
 	"github.com/Azure/karpenter-provider-azure/pkg/controllers/nodeclass/status"
+	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
 	"github.com/Azure/karpenter-provider-azure/pkg/test"
 
@@ -176,6 +178,43 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 
 	BeforeEach(func() {
 		nodeClass = test.AKSNodeClass()
+	})
+
+	Context("ACL candidate images", func() {
+		var candidateOptions *options.Options
+		var imageReconciler *status.NodeImageReconciler
+
+		BeforeEach(func() {
+			candidateOptions = test.Options(test.OptionsFields{UseSIG: lo.ToPtr(true), ProvisionMode: lo.ToPtr(consts.ProvisionModeAKSMachineAPI)})
+			candidateOptions.TestOnlyACLImageID = imagefamily.BuildImageIDSIG("12345678-1234-1234-1234-123456789012", "ci", "builds", "arbitrary-candidate", "1.2.3")
+			candidateOptions.TestOnlyACLImageArchitecture = "amd64"
+			candidateOptions.TestOnlyACLImageFIPSMode = "Disabled"
+			ctx = candidateOptions.ToContext(ctx)
+			nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)
+			nodeClass.Spec.Security = &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}}
+			nodeClass.Status.KubernetesVersion = lo.ToPtr(testK8sVersion)
+			nodeClass.Status.Images = getExpectedTestSIGImages(oldSIGImageVersion)
+			nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeImagesReady)
+			imageReconciler = status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, "kube-system")
+			ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
+		})
+
+		It("should select the exact candidate outside the maintenance window", func() {
+			_, err := imageReconciler.Reconcile(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(nodeClass.Status.Images).To(HaveLen(1))
+			Expect(nodeClass.Status.Images[0].ID).To(Equal(candidateOptions.TestOnlyACLImageID))
+			Expect(nodeClass.Status.ObservedVersions.LatestImageVersion).To(Equal(lo.ToPtr("1.2.3")))
+			Expect(nodeClass.StatusConditions().IsTrue(v1beta1.ConditionTypeImagesReady)).To(BeTrue())
+		})
+
+		It("should clear stale images and readiness when candidate metadata is incompatible", func() {
+			nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSModeFIPS)
+			_, err := imageReconciler.Reconcile(ctx, nodeClass)
+			Expect(err).To(HaveOccurred())
+			Expect(nodeClass.Status.Images).To(BeEmpty())
+			Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("InvalidACLCandidateImage"))
+		})
 	})
 
 	testCases := []struct {

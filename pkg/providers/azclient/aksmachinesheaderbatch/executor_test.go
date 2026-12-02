@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/instance/offerings"
@@ -141,6 +142,55 @@ func awaitAll(t *testing.T, requests ...*batcher.BatchedRequest[aksMachineCreate
 // =====================================================================
 // Executor unit tests — deterministic, no background loop
 // =====================================================================
+
+type headerCaptureTransport struct {
+	headers http.Header
+}
+
+func (t *headerCaptureTransport) Do(req *http.Request) (*http.Response, error) {
+	t.headers = req.Header.Clone()
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+}
+
+func TestClientCustomImageHeaders(t *testing.T) {
+	t.Parallel()
+	g := gomega.NewWithT(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock := &recordingClient{}
+	client := NewClient(ctx, mock, batcher.Options{MaxBatchSize: 1, IdleTimeout: time.Millisecond, MaxTimeout: time.Millisecond})
+	for _, image := range []string{"candidate-a", "candidate-b", ""} {
+		requestCtx := ctx
+		if image != "" {
+			headers := make(http.Header)
+			headers.Set("OSImageName", image)
+			headers.Set("OSImageVersion", "1.2.3")
+			headers.Set("AKSHTTPCustomFeatures", "Microsoft.ContainerService/UseCustomizedOSImage")
+			requestCtx = WithCustomImageHeaders(ctx, headers)
+			headers.Set("OSImageName", "mutated-after-attachment")
+		}
+		apiErr, err := client.BeginCreateWithBatch(requestCtx, "rg", "cluster", "pool", "m-"+image, tpl("Standard_D2s_v3", nil, nil))
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		g.Expect(apiErr).To(gomega.BeNil())
+		calls := mock.snapshot()
+		g.Expect(calls[len(calls)-1].parameters.Properties.NodeImageVersion).To(gomega.BeNil())
+		capture := &headerCaptureTransport{}
+		pipeline := runtime.NewPipeline("test", "v0.0.0", runtime.PipelineOptions{}, &policy.ClientOptions{Transport: capture})
+		req, err := runtime.NewRequest(calls[len(calls)-1].ctx, http.MethodPut, "https://example.test/machine")
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		_, err = pipeline.Do(req)
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+		g.Expect(capture.headers.Get("BatchPutMachine")).ToNot(gomega.BeEmpty())
+		g.Expect(capture.headers.Get("OSImageName")).To(gomega.Equal(image))
+		if image != "" {
+			g.Expect(capture.headers.Get("OSImageVersion")).To(gomega.Equal("1.2.3"))
+			g.Expect(capture.headers.Get("AKSHTTPCustomFeatures")).To(gomega.Equal("Microsoft.ContainerService/UseCustomizedOSImage"))
+		} else {
+			g.Expect(capture.headers.Get("OSImageVersion")).To(gomega.BeEmpty())
+			g.Expect(capture.headers.Get("AKSHTTPCustomFeatures")).To(gomega.BeEmpty())
+		}
+	}
+}
 
 func TestExecutorSingleAPICallForBatch(t *testing.T) {
 	t.Parallel()

@@ -30,11 +30,12 @@ import (
 
 // aksMachineCreatePayload is the per-request payload to be batched on.
 type aksMachineCreatePayload struct {
-	resourceGroupName string
-	resourceName      string
-	agentPoolName     string
-	machineName       string
-	machineBody       *armcontainerservice.Machine
+	resourceGroupName  string
+	resourceName       string
+	agentPoolName      string
+	machineName        string
+	machineBody        *armcontainerservice.Machine
+	customImageHeaders http.Header
 }
 
 // executor sends batches to Azure using the BatchPutMachine HTTP header.
@@ -62,9 +63,12 @@ func (e *executor) executeBatch(ctx context.Context, batch *batcher.Batch[aksMac
 		distributeOperationalError(batch, fmt.Errorf("failed to build header for batch API: %w", err))
 		return
 	}
-	ctxWithHeader := policy.WithHTTPHeader(ctx, http.Header{
-		"BatchPutMachine": []string{header},
-	})
+	headers := batch.Requests[0].Payload.customImageHeaders.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	headers.Set("BatchPutMachine", header)
+	ctxWithHeader := policy.WithHTTPHeader(ctx, headers)
 	// Also mirror entries into context for fakes/testing.
 	// See WithFakeBatchEntries for why this duplication is necessary.
 	ctxWithHeader = WithFakeBatchEntries(ctxWithHeader, entries)

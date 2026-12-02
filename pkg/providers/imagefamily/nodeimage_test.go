@@ -24,6 +24,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
+	"github.com/Azure/karpenter-provider-azure/pkg/consts"
 	"github.com/Azure/karpenter-provider-azure/pkg/fake"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
 	"github.com/Azure/karpenter-provider-azure/pkg/test"
@@ -124,6 +125,67 @@ var _ = Describe("NodeImageProvider tests", func() {
 
 		nodeClass = test.AKSNodeClass(test.WithVersionBasedDefaults(env.Version))
 		test.ApplyDefaultStatus(nodeClass, env, testOptions.UseSIG)
+	})
+
+	Context("ACL candidate images", func() {
+		BeforeEach(func() {
+			testOptions.UseSIG = true
+			testOptions.ProvisionMode = consts.ProvisionModeAKSMachineAPI
+			testOptions.TestOnlyACLImageID = imagefamily.BuildImageIDSIG(sigSubscription, "ci", "builds", "arbitrary-definition", "1.2.3")
+			testOptions.TestOnlyACLImageArchitecture = "amd64"
+			testOptions.TestOnlyACLImageFIPSMode = "Disabled"
+			nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)
+			nodeClass.Spec.Security = &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}}
+		})
+
+		DescribeTable("should resolve only the exact candidate with explicit compatibility", func(arch, fips string) {
+			testOptions.TestOnlyACLImageArchitecture = arch
+			testOptions.TestOnlyACLImageFIPSMode = fips
+			nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSMode(fips))
+			// A candidate need not have been published through the node image API.
+			nodeImageVersionsAPI.Error = fmt.Errorf("published image API must not be used")
+			images, err := nodeImageProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(images).To(HaveLen(1))
+			Expect(images[0].ID).To(Equal(testOptions.TestOnlyACLImageID))
+			Expect(images[0].Requirements.Get("kubernetes.io/arch").Values()).To(Equal([]string{arch}))
+			Expect(images[0].Requirements.Get(v1beta1.LabelSKUHyperVGeneration).Values()).To(Equal([]string{v1beta1.HyperVGenerationV2}))
+			Expect(nodeImageProvider.GetLatestVersion(ctx, nodeClass)).To(Equal("1.2.3"))
+		},
+			Entry("amd64 non-FIPS", "amd64", "Disabled"),
+			Entry("arm64 FIPS", "arm64", "FIPS"),
+		)
+
+		DescribeTable("should reject incompatible candidates without a published fallback", func(change func()) {
+			change()
+			_, err := nodeImageProvider.List(ctx, nodeClass)
+			Expect(err).To(HaveOccurred())
+			_, err = nodeImageProvider.GetLatestVersion(ctx, nodeClass)
+			Expect(err).To(HaveOccurred())
+		},
+			Entry("FIPS mismatch", func() { nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSModeFIPS) }),
+			Entry("no Secure Boot", func() { nodeClass.Spec.Security.TrustedLaunch.SecureBoot = lo.ToPtr(false) }),
+			Entry("no vTPM", func() { nodeClass.Spec.Security.TrustedLaunch.VTPM = lo.ToPtr(false) }),
+			Entry("VM mode", func() { testOptions.ProvisionMode = consts.ProvisionModeAKSScriptless }),
+			Entry("image pinning", func() { nodeClass.Spec.Versions = &v1beta1.Versions{NodeImageVersion: lo.ToPtr("1.2.3")} }),
+		)
+
+		It("should not override AzureLinux images or cache a previous candidate", func() {
+			images, err := nodeImageProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(images[0].ID).To(Equal(testOptions.TestOnlyACLImageID))
+			testOptions.TestOnlyACLImageID = strings.ReplaceAll(testOptions.TestOnlyACLImageID, "1.2.3", "1.2.4")
+			images, err = nodeImageProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(images[0].ID).To(Equal(testOptions.TestOnlyACLImageID))
+			Expect(nodeImageProvider.GetLatestVersion(ctx, nodeClass)).To(Equal("1.2.4"))
+
+			nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureLinuxImageFamily)
+			images, err = nodeImageProvider.List(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(images).ToNot(BeEmpty())
+			Expect(images[0].ID).ToNot(Equal(testOptions.TestOnlyACLImageID))
+		})
 	})
 
 	Context("List CIG Images", func() {

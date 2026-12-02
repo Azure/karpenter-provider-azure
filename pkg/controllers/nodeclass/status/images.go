@@ -126,6 +126,12 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 	}
 
 	reqImgVer, reqK8sVer := requestedVersions(nodeClass)
+	candidate, err := imagefamily.ACLCandidateImage(ctx, nodeClass)
+	if err != nil {
+		nodeClass.Status.Images = nil
+		nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeImagesReady, "InvalidACLCandidateImage", err.Error())
+		return reconcile.Result{}, err
+	}
 	if reqImgVer != "" && !validatePinning(reqImgVer, reqK8sVer, nodeClass) {
 		return reconcile.Result{RequeueAfter: requeueTime}, nil
 	}
@@ -178,7 +184,7 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 	// Note: We want to handle cases 1-3 regardless of maintenance window state, since they are either
 	// for initialization, based off an underlying customer operation, or a different update we're
 	// dependant upon which would have already been preformed within its required maintenance Window.
-	shouldUpdate := imageVersionsUnready(nodeClass) || pinningShouldUpdate || unpinning
+	shouldUpdate := imageVersionsUnready(nodeClass) || pinningShouldUpdate || unpinning || candidate != nil
 	if !shouldUpdate {
 		// Case 4: Check if the maintenance window is open
 		shouldUpdate, err = r.isMaintenanceWindowOpen(ctx)
