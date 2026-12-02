@@ -87,6 +87,7 @@ func (s *nodeIdentitiesValue) String() string { return strings.Join(*s, ",") }
 type optionsKey struct{}
 
 type Options struct {
+	EnableSpotInterruption  bool    `json:"enableSpotInterruption,omitempty"`
 	ClusterName             string  `json:"clusterName,omitempty"`
 	ClusterEndpoint         string  `json:"clusterEndpoint,omitempty"` // => APIServerName in bootstrap, except needs to be w/o https/port
 	VMMemoryOverheadPercent float64 `json:"vmMemoryOverheadPercent,omitempty"`
@@ -140,6 +141,7 @@ type Options struct {
 }
 
 func (o *Options) AddFlags(fs *coreoptions.FlagSet) {
+	fs.BoolVar(&o.EnableSpotInterruption, "enable-spot-interruption", env.WithDefaultBool("ENABLE_SPOT_INTERRUPTION", false), "Use separate Spot advisory and mandatory Preempt handling. Requires the SpotRebalanceRecommended NPD signal for advisory replacement.")
 	fs.StringVar(&o.ClusterName, "cluster-name", env.WithDefaultString("CLUSTER_NAME", ""), "[REQUIRED] The kubernetes cluster name for resource tags.")
 	fs.StringVar(&o.ClusterEndpoint, "cluster-endpoint", env.WithDefaultString("CLUSTER_ENDPOINT", ""), "[REQUIRED] The external kubernetes cluster endpoint for new nodes to connect with.")
 	fs.Float64Var(&o.VMMemoryOverheadPercent, "vm-memory-overhead-percent", utils.WithDefaultFloat64("VM_MEMORY_OVERHEAD_PERCENT", 0.075), "The VM memory overhead as a percent that will be subtracted from the total memory for all instance types.")
@@ -239,6 +241,15 @@ func (o *Options) String() string {
 	}
 
 	return string(json)
+}
+
+// ValidateSpotRepair protects replacement-first advisory semantics when the
+// separate interruption path is enabled. Legacy mode intentionally ignores advisories.
+func (o *Options) ValidateSpotRepair(core *coreoptions.Options) error {
+	if o.EnableSpotInterruption && !core.LegacyNodeRepair && core.FeatureGates.NodeRepair && core.FeatureGates.TerminateFirstRepair {
+		return fmt.Errorf("separate Spot advisory replacement requires TerminateFirstRepair=false")
+	}
+	return nil
 }
 
 func (o *Options) ToContext(ctx context.Context) context.Context {

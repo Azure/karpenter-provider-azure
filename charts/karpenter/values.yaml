@@ -180,6 +180,11 @@ logErrorOutputPaths:
   - stderr
 # -- Global Settings to configure Karpenter
 settings:
+  # -- Use SpotRebalanceRecommended for budget-aware advisory replacement and
+  # handle explicit mandatory Preempt immediately in both repair modes. Enable
+  # after the dedicated advisory producer is deployed. NodeRepair=true and
+  # legacyNodeRepair=false are required for advisory replacement.
+  enableSpotInterruption: false
   # -- The maximum length of a batch window. The longer this is, the more pods we can consider for provisioning at one
   # time which usually results in fewer but larger nodes.
   batchMaxDuration: 10s
