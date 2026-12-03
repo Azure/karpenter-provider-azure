@@ -1,0 +1,103 @@
+name: Contributor Affiliation
+
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  classify:
+    name: Classify contributor affiliation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      CONFIG: .github/automation/contributor-affiliation/config.json
+      ITEM_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          disable-telemetry: true
+          disable-sudo: true
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+
+      - name: Check out trusted configuration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Classify contributor and apply label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Load the checked-in affiliation policy.
+            const fs = require("fs");
+            const config = JSON.parse(fs.readFileSync(process.env.CONFIG, "utf8"));
+            const managedLabels = Object.values(config.labels);
+
+            // Read the current author and labels for the event item.
+            const itemNumber = Number(process.env.ITEM_NUMBER);
+            const { data: item } = await github.rest.issues.get({
+              ...context.repo,
+              issue_number: itemNumber,
+            });
+            const authorLogin = item.user.login;
+            const authorType = item.user.type;
+            const authorAssociation = item.author_association;
+
+            // Choose one affiliation label using trusted GitHub metadata.
+            const lowerLogin = authorLogin.toLowerCase();
+            const isBot = authorType === "Bot" || lowerLogin.endsWith("[bot]");
+            const owners = new Set(config.owners.map((login) => login.toLowerCase()));
+            let desiredLabel;
+            if (isBot) {
+              desiredLabel = config.labels.bot;
+            } else if (owners.has(lowerLogin)) {
+              desiredLabel = config.labels.owner;
+            } else if (authorAssociation === "MEMBER" || authorAssociation === "OWNER") {
+              // Policy assumption: membership in the Azure organization is treated as Microsoft affiliation.
+              desiredLabel = config.labels.msft;
+            } else {
+              // Catch-all for authors who are not otherwise classified; this does not assert external affiliation.
+              desiredLabel = config.labels.public;
+            }
+
+            // Add the desired label before changing any existing affiliation labels.
+            const currentLabels = item.labels
+              .map((label) => typeof label === "string" ? label : label.name)
+              .filter(Boolean);
+            if (!currentLabels.includes(desiredLabel)) {
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: itemNumber,
+                labels: [desiredLabel],
+              });
+            }
+
+            // Remove other affiliation labels managed by this workflow.
+            for (const staleLabel of managedLabels) {
+              if (staleLabel === desiredLabel || !currentLabels.includes(staleLabel)) {
+                continue;
+              }
+              try {
+                await github.rest.issues.removeLabel({
+                  ...context.repo,
+                  issue_number: itemNumber,
+                  name: staleLabel,
+                });
+              } catch (error) {
+                if (error.status !== 404) {
+                  throw error;
+                }
+              }
+            }

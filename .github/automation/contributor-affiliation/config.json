@@ -1,0 +1,16 @@
+{
+  "owners": [
+    "comtalyst",
+    "matthchr",
+    "MaximilianoUribe",
+    "PabloTriv",
+    "tallaxes",
+    "theunrepentantgeek"
+  ],
+  "labels": {
+    "owner": "contributor/owner",
+    "bot": "contributor/bot",
+    "msft": "contributor/msft",
+    "public": "contributor/public"
+  }
+}
