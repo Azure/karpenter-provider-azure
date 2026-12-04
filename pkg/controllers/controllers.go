@@ -33,6 +33,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
 	azurecache "github.com/Azure/karpenter-provider-azure/pkg/cache"
+	"github.com/Azure/karpenter-provider-azure/pkg/controllers/node/interruption"
 	nodeclaimgarbagecollection "github.com/Azure/karpenter-provider-azure/pkg/controllers/nodeclaim/garbagecollection"
 	nodeclasshash "github.com/Azure/karpenter-provider-azure/pkg/controllers/nodeclass/hash"
 	nodeclassstatus "github.com/Azure/karpenter-provider-azure/pkg/controllers/nodeclass/status"
@@ -92,6 +93,9 @@ func NewControllers(
 
 		instancetypecontroller.NewController(instanceTypesProvider),
 		quotacontroller.NewController(quotaProvider, clk),
+	}
+	if options.FromContext(ctx).EnableSpotInterruption {
+		controllers = append(controllers, interruption.NewController(kubeClient, cloudProvider, recorder, clk))
 	}
 	return controllers
 }

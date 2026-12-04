@@ -359,6 +359,31 @@ var _ = Describe("CloudProvider", func() {
 			Expect(corecloudprovider.IsNodeRebootNotImplementedError(err)).To(BeTrue())
 		})
 
+		DescribeTable("should separate advisory repair from mandatory interruption", func(legacy bool) {
+			provider := New(nil, nil, nil, nil, nil, nil, nil, legacy, WithSeparateSpotSignals(true))
+			policies := provider.RepairPolicies()
+			Expect(policies).NotTo(ContainElement(HaveField("ConditionType", v1.NodeConditionType(SpotConditionPreemptionScheduled))))
+			if legacy {
+				Expect(policies).To(HaveLen(3))
+				Expect(policies).NotTo(ContainElement(HaveField("ConditionType", v1.NodeConditionType(SpotConditionRebalanceRecommended))))
+				return
+			}
+			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{FeatureGates: coretest.FeatureGates{NodeRepair: lo.ToPtr(true)}, LegacyNodeRepair: lo.ToPtr(false)}))
+			matcher, err := health.NewRepairPolicyMatcher(repairCtx, provider)
+			Expect(err).NotTo(HaveOccurred())
+			node := coretest.Node()
+			node.Status.Conditions = []v1.NodeCondition{
+				{Type: SpotConditionPreemptionScheduled, Status: v1.ConditionTrue, Message: "Preempt Scheduled: Wed, 2 Dec 2026 12:00:00 GMT."},
+				{Type: SpotConditionRebalanceRecommended, Status: v1.ConditionTrue},
+			}
+			matches := matcher.Match(node)
+			Expect(matches).To(HaveLen(1))
+			result := health.Resolve(matches, time.Now(), time.Time{})
+			Expect(result.Condition).To(Equal(v1.NodeConditionType(SpotConditionRebalanceRecommended)))
+			Expect(result.TerminationGracePeriod).To(Equal(lo.ToPtr(time.Minute)))
+			Expect(result.Action).To(Equal(corecloudprovider.ReplaceNode))
+		}, Entry("legacy ignores advisory", true), Entry("budget-aware replaces advisory", false))
+
 		DescribeTable("should preserve repair tolerations and forceful drain bounds", func(conditionType v1.NodeConditionType, conditionStatus v1.ConditionStatus, toleration time.Duration) {
 			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
 				FeatureGates:     coretest.FeatureGates{NodeRepair: lo.ToPtr(true)},

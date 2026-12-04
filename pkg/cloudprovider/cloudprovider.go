@@ -75,6 +75,7 @@ const (
 	InstanceTypeResolutionFailedReason = "InstanceTypeResolutionFailed"
 	CreateInstanceFailedReason         = "CreateInstanceFailed"
 	SpotConditionPreemptionScheduled   = "PreemptionScheduled"
+	SpotConditionRebalanceRecommended  = "SpotRebalanceRecommended"
 )
 
 var _ cloudprovider.CloudProvider = (*CloudProvider)(nil)
@@ -89,6 +90,7 @@ type CloudProvider struct {
 	instanceTypeStore          *nodeoverlay.InstanceTypeStore
 	instancePromiseWg          sync.WaitGroup
 	legacyRepairPolicies       bool
+	separateSpotSignals        bool
 }
 
 func New(
@@ -100,8 +102,9 @@ func New(
 	imageProvider imagefamily.NodeImageProvider,
 	store *nodeoverlay.InstanceTypeStore,
 	legacyRepairPolicies bool,
+	opts ...func(*CloudProvider),
 ) *CloudProvider {
-	return &CloudProvider{
+	provider := &CloudProvider{
 		instanceTypeProvider:       instanceTypeProvider,
 		vmInstanceProvider:         vmInstanceProvider,
 		aksMachineInstanceProvider: aksMachineInstanceProvider,
@@ -111,6 +114,14 @@ func New(
 		instanceTypeStore:          store,
 		legacyRepairPolicies:       legacyRepairPolicies,
 	}
+	for _, opt := range opts {
+		opt(provider)
+	}
+	return provider
+}
+
+func WithSeparateSpotSignals(enabled bool) func(*CloudProvider) {
+	return func(provider *CloudProvider) { provider.separateSpotSignals = enabled }
 }
 
 // WaitForInstancePromises blocks until all in-flight async Create goroutines have completed.
@@ -571,10 +582,29 @@ func (c *CloudProvider) GetSupportedNodeClasses() []status.Object {
 }
 
 func (c *CloudProvider) RepairPolicies() []cloudprovider.RepairPolicy {
+	policies := budgetAwareRepairPolicies()
 	if c.legacyRepairPolicies {
-		return legacyRepairPolicies()
+		policies = legacyRepairPolicies()
 	}
-	return budgetAwareRepairPolicies()
+	if !c.separateSpotSignals {
+		return policies
+	}
+	// Mandatory Preempt belongs to the interruption controller in both modes.
+	// The combined signal still includes advisory events during producer rollout.
+	policies = lo.Reject(policies, func(policy cloudprovider.RepairPolicy, _ int) bool {
+		return policy.ConditionType == SpotConditionPreemptionScheduled
+	})
+	if !c.legacyRepairPolicies {
+		policies = append(policies, cloudprovider.RepairPolicy{
+			ConditionType:          SpotConditionRebalanceRecommended,
+			ConditionStatus:        corev1.ConditionTrue,
+			ReasonRegex:            ".*",
+			TolerationDuration:     0,
+			TerminationGracePeriod: lo.ToPtr(time.Minute),
+			Action:                 cloudprovider.ReplaceNode,
+		})
+	}
+	return policies
 }
 
 func legacyRepairPolicies() []cloudprovider.RepairPolicy {

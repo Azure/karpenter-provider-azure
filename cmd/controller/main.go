@@ -24,6 +24,7 @@ import (
 
 	"github.com/Azure/karpenter-provider-azure/pkg/cloudprovider"
 	"github.com/Azure/karpenter-provider-azure/pkg/controllers"
+	"github.com/Azure/karpenter-provider-azure/pkg/controllers/node/interruption"
 	"github.com/Azure/karpenter-provider-azure/pkg/operator"
 	"github.com/go-logr/zapr"
 	"github.com/samber/lo"
@@ -48,6 +49,7 @@ func main() {
 	lo.Must0(operator.WaitForCRDs(ctx, 2*time.Minute, ctrl.GetConfigOrDie(), logger), "failed waiting for CRDs")
 
 	ctx, op := operator.NewOperator(coreoperator.NewOperator())
+	lo.Must0(options.FromContext(ctx).ValidateSpotRepair(coreoptions.FromContext(ctx)))
 
 	// TODO: Consider also dumping at least some core options
 	logger.V(0).Info("Initial options", "options", options.FromContext(ctx).String())
@@ -61,6 +63,7 @@ func main() {
 		op.ImageProvider,
 		op.InstanceTypeStore,
 		coreoptions.FromContext(ctx).LegacyNodeRepair,
+		cloudprovider.WithSeparateSpotSignals(options.FromContext(ctx).EnableSpotInterruption),
 	)
 
 	lo.Must0(op.AddHealthzCheck("cloud-provider", aksCloudProvider.LivenessProbe))
@@ -70,19 +73,23 @@ func main() {
 	repairPolicyMatcher := lo.Must(health.NewRepairPolicyMatcher(ctx, cloudProvider))
 	clusterState := state.NewCluster(op.Clock, op.GetClient(), cloudProvider, state.WithRepairPolicyMatcher(repairPolicyMatcher))
 
+	coreControllers := corecontrollers.NewControllers(
+		ctx,
+		op.Manager,
+		op.Clock,
+		op.GetClient(),
+		op.EventRecorder,
+		cloudProvider,
+		overlayUndecoratedCloudProvider,
+		clusterState,
+		op.InstanceTypeStore,
+		op.PredictionStore,
+	)
+	if options.FromContext(ctx).EnableSpotInterruption {
+		coreControllers = interruption.WithQueueCleanup(coreControllers, op.GetClient())
+	}
 	op.
-		WithControllers(ctx, corecontrollers.NewControllers(
-			ctx,
-			op.Manager,
-			op.Clock,
-			op.GetClient(),
-			op.EventRecorder,
-			cloudProvider,
-			overlayUndecoratedCloudProvider,
-			clusterState,
-			op.InstanceTypeStore,
-			op.PredictionStore,
-		)...).
+		WithControllers(ctx, coreControllers...).
 		WithControllers(ctx, controllers.NewControllers(
 			ctx,
 			op.Manager,
