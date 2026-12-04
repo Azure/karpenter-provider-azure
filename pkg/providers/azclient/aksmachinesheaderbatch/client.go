@@ -78,11 +78,12 @@ func (c *Client) BeginCreateWithBatch(
 	machine *armcontainerservice.Machine,
 ) (*offerings.HandlableError, error) {
 	responseChan, err := c.b.Enqueue(aksMachineCreatePayload{
-		resourceGroupName: resourceGroupName,
-		resourceName:      resourceName,
-		agentPoolName:     agentPoolName,
-		machineName:       machineName,
-		machineBody:       machine,
+		resourceGroupName:  resourceGroupName,
+		resourceName:       resourceName,
+		agentPoolName:      agentPoolName,
+		machineName:        machineName,
+		machineBody:        machine,
+		customImageHeaders: customImageHeaders(ctx),
 	})
 	if err != nil {
 		return nil, err
