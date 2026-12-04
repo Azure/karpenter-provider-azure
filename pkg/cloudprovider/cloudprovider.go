@@ -598,12 +598,8 @@ func legacyRepairPolicies() []cloudprovider.RepairPolicy {
 			TolerationDuration: 0,
 			Action:             cloudprovider.ReplaceNode,
 		},
-		{
-			ConditionType:      SpotConditionPreemptionScheduled,
-			ConditionStatus:    corev1.ConditionTrue,
-			TolerationDuration: 0,
-			Action:             cloudprovider.ReplaceNode,
-		},
+		// PreemptionScheduled also covers non-binding Spot rebalance advisories.
+		// node.interruption distinguishes actual preemption and preserves its deadline.
 	}
 }
 
@@ -640,20 +636,8 @@ func budgetAwareRepairPolicies() []cloudprovider.RepairPolicy {
 			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
 			Action:                 cloudprovider.ReplaceNode,
 		},
-		// Fast-path repair for Azure Spot VMs that received a platform eviction signal.
-		// The condition is emitted by a node-level agent that polls the Instance Metadata
-		// Service for SpotRebalanceRecommendation / Preempt events. Spot eviction notice
-		// is ~30s, so toleration is 0 — we want repair to become eligible immediately
-		// rather than waiting for the NodeReady=Unknown 10-minute backstop.
-		// Budgets and replacement initialization can still delay termination.
-		{
-			ConditionType:          SpotConditionPreemptionScheduled,
-			ConditionStatus:        corev1.ConditionTrue,
-			ReasonRegex:            ".*",
-			TolerationDuration:     0,
-			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
-			Action:                 cloudprovider.ReplaceNode,
-		},
+		// PreemptionScheduled also covers non-binding Spot rebalance advisories.
+		// node.interruption distinguishes actual preemption and preserves its deadline.
 	}
 }
 

@@ -364,7 +364,7 @@ var _ = Describe("CloudProvider", func() {
 				LegacyNodeRepair: lo.ToPtr(false),
 			}))
 			legacyProvider := New(nil, nil, nil, nil, nil, nil, nil, legacyRepairMode)
-			Expect(legacyProvider.RepairPolicies()).To(HaveLen(4))
+			Expect(legacyProvider.RepairPolicies()).To(HaveLen(3))
 			Expect(legacyProvider.RepairPolicies()).To(ContainElement(corecloudprovider.RepairPolicy{
 				ConditionType:      conditionType,
 				ConditionStatus:    conditionStatus,
@@ -399,13 +399,37 @@ var _ = Describe("CloudProvider", func() {
 			Entry("NodeReady=False", v1.NodeReady, v1.ConditionFalse, 10*time.Minute),
 			Entry("NodeReady=Unknown", v1.NodeReady, v1.ConditionUnknown, 10*time.Minute),
 			Entry("NodeHealthy=False", v1.NodeConditionType("kubernetes.azure.com/NodeHealthy"), v1.ConditionFalse, time.Duration(0)),
-			Entry("PreemptionScheduled=True", v1.NodeConditionType(SpotConditionPreemptionScheduled), v1.ConditionTrue, time.Duration(0)),
 		)
+
+		It("should exclude PreemptionScheduled from both legacy and budget-aware repair policies", func() {
+			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
+				FeatureGates:     coretest.FeatureGates{NodeRepair: lo.ToPtr(true)},
+				LegacyNodeRepair: lo.ToPtr(false),
+			}))
+			for _, legacy := range []bool{legacyRepairMode, budgetAwareRepairMode} {
+				provider := New(nil, nil, nil, nil, nil, nil, nil, legacy)
+				for _, policy := range provider.RepairPolicies() {
+					Expect(policy.ConditionType).ToNot(Equal(v1.NodeConditionType(SpotConditionPreemptionScheduled)))
+				}
+			}
+			provider := New(nil, nil, nil, nil, nil, nil, nil, budgetAwareRepairMode)
+			matcher, err := health.NewRepairPolicyMatcher(repairCtx, provider)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(matcher).ToNot(BeNil())
+			node := coretest.Node()
+			node.Status.Conditions = []v1.NodeCondition{{
+				Type:               v1.NodeConditionType(SpotConditionPreemptionScheduled),
+				Status:             v1.ConditionTrue,
+				Reason:             "SpotEvictionIncoming",
+				LastTransitionTime: metav1.NewTime(fakeClock.Now()),
+			}}
+			Expect(matcher.Match(node)).To(BeEmpty())
+		})
 
 		It("should select the legacy policy set explicitly", func() {
 			provider := New(nil, nil, nil, nil, nil, nil, nil, legacyRepairMode)
 			policies := provider.RepairPolicies()
-			Expect(policies).To(HaveLen(4))
+			Expect(policies).To(HaveLen(3))
 			for _, policy := range policies {
 				Expect(policy.Action).To(Equal(corecloudprovider.ReplaceNode))
 				Expect(policy.ReasonRegex).To(BeEmpty())
