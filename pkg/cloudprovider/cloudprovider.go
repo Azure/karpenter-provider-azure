@@ -599,9 +599,11 @@ func legacyRepairPolicies() []cloudprovider.RepairPolicy {
 			Action:             cloudprovider.ReplaceNode,
 		},
 		{
-			ConditionType:      SpotConditionPreemptionScheduled,
-			ConditionStatus:    corev1.ConditionTrue,
-			TolerationDuration: 0,
+			ConditionType:   SpotConditionPreemptionScheduled,
+			ConditionStatus: corev1.ConditionTrue,
+			// Delay legacy repair to give workloads time to react to the combined
+			// advisory/Preempt signal. This does not delay Azure's own eviction.
+			TolerationDuration: time.Minute,
 			Action:             cloudprovider.ReplaceNode,
 		},
 	}
