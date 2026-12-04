@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27-bookworm@sha256:8cbcec825ea146632d907d4e35d3f4914fafcb26b62f0b3eb7b37f33fe9c4e1f
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27-bookworm@sha256:7bb5cfcc2d9285e0f1de56d6fa27656610ba153b7af4c2a02eaa8b6cc1d227e4
 
 # [Optional] Uncomment this section to install additional OS packages.
 # graphviz for pprof
