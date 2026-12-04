@@ -9,7 +9,8 @@ set -euo pipefail
 # - public and generated self-hosted values remain default-disabled;
 # - CapacityBuffer and PodTemplate RBAC is present only when the gate is enabled;
 # - both CRD delivery paths contain exactly one v1beta1 CapacityBuffer CRD; and
-# - every packaged CRD is byte-for-byte identical to the pinned Karpenter core CRD.
+# - every packaged CRD is byte-for-byte identical to the pinned Karpenter core CRD
+#   (ignoring the karpenter-crd chart's additionalAnnotations block).
 # Runtime provisioning and lifecycle behavior belongs in the CapacityBuffer E2E suite.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -172,10 +173,13 @@ for crd in \
     pkg/apis/crds/autoscaling.x-k8s.io_capacitybuffers.yaml \
     charts/karpenter-crd/templates/autoscaling.x-k8s.io_capacitybuffers.yaml \
     charts/karpenter/crds/autoscaling.x-k8s.io_capacitybuffers.yaml; do
-    storage_version="$(yq eval '.spec.versions[] | select(.storage == true) | .name' "$crd")"
-    [[ "$(yq eval '.spec.group' "$crd")" == "autoscaling.x-k8s.io" && "$storage_version" == "v1beta1" ]] || {
+    # Drop the karpenter-crd chart's additionalAnnotations block (hack/mutation/crd_annotations.sh).
+    plain="$tmp_dir/$(basename "$crd").plain"
+    sed '/{{- with .Values.additionalAnnotations }}/,/{{- end }}/d' "$crd" >"$plain"
+    storage_version="$(yq eval '.spec.versions[] | select(.storage == true) | .name' "$plain")"
+    [[ "$(yq eval '.spec.group' "$plain")" == "autoscaling.x-k8s.io" && "$storage_version" == "v1beta1" ]] || {
         echo "expected autoscaling.x-k8s.io/v1beta1 storage version in $crd"
         exit 1
     }
-    cmp "$core_crd" "$crd"
+    cmp "$core_crd" "$plain"
 done
