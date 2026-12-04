@@ -227,6 +227,38 @@ var _ = Describe("InstanceType Provider", func() {
 	})
 
 	Context("AKS memory reservations", func() {
+		DescribeTable("should reject stale NodeClaims below the node-hardening memory floor before creating Azure resources", func(provisionMode string) {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				ProvisionMode:       lo.ToPtr(provisionMode),
+				EnableNodeHardening: lo.ToPtr(true),
+			}))
+			nodeClass.Spec.MaxPods = lo.ToPtr(int32(30))
+			nodeClass.Spec.Kubelet = &v1beta1.KubeletConfiguration{
+				KubeReserved: &v1beta1.KubeReserved{MemoryMB: lo.ToPtr(int32(750))},
+			}
+			nodeClaim := coretest.NodeClaim(karpv1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{karpv1.NodePoolLabelKey: nodePool.Name}},
+				Spec: karpv1.NodeClaimSpec{
+					NodeClassRef: nodePool.Spec.Template.Spec.NodeClassRef,
+					Requirements: []karpv1.NodeSelectorRequirementWithMinValues{{
+						Key:      v1.LabelInstanceTypeStable,
+						Operator: v1.NodeSelectorOpIn,
+						Values:   []string{"Standard_D2_v2"},
+					}},
+				},
+			})
+			ExpectApplied(ctx, env.Client, nodePool, nodeClass, nodeClaim)
+			claim, err := CreateAndWaitForPromises(ctx, cloudProvider, azureEnv, nodeClaim)
+			Expect(corecloudprovider.IsInsufficientCapacityError(err)).To(BeTrue())
+			Expect(claim).To(BeNil())
+			Expect(azureEnv.VirtualMachinesAPI.VirtualMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+			Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+		},
+			Entry("scriptless", consts.ProvisionModeAKSScriptless),
+			Entry("AKS Machine API", consts.ProvisionModeAKSMachineAPI),
+			Entry("batched AKS Machine API", consts.ProvisionModeAKSMachineAPIHeaderBatch),
+		)
+
 		DescribeTable("should provision a pod that fits the AKS reservation but not the legacy estimate", func(provisionMode string) {
 			provisionCtx, provisionEnv := ctx, azureEnv
 			provisionCluster, provisionCloudProvider, provisioner := cluster, cloudProvider, coreProvisioner
@@ -899,6 +931,39 @@ var _ = Describe("InstanceType Provider", func() {
 		)
 
 		Context("Cache invalidation with LocalDNS", func() {
+			DescribeTable("should account for resolved Preferred LocalDNS state per SKU without reusing stale reservations", func(provisionMode string) {
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+					ProvisionMode:       lo.ToPtr(provisionMode),
+					EnableNodeHardening: lo.ToPtr(true),
+				}))
+				nodeClass.Spec.LocalDNS = &v1beta1.LocalDNS{Mode: v1beta1.LocalDNSModePreferred}
+
+				for _, state := range []v1beta1.LocalDNSState{
+					v1beta1.LocalDNSStateDisabled,
+					v1beta1.LocalDNSStateEnabled,
+					v1beta1.LocalDNSStateDisabled,
+				} {
+					nodeClass.Status.LocalDNSState = lo.ToPtr(state)
+					instanceTypes, err := azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+					Expect(err).ToNot(HaveOccurred())
+					for _, name := range []string{"Standard_D2s_v3", "Standard_D4s_v3"} {
+						instanceType := lo.FindOrElse(instanceTypes, nil, func(instanceType *corecloudprovider.InstanceType) bool {
+							return instanceType.Name == name
+						})
+						Expect(instanceType).ToNot(BeNil())
+						wantMemory := "400Mi"
+						if state == v1beta1.LocalDNSStateEnabled && name == "Standard_D4s_v3" {
+							wantMemory = "500Mi"
+						}
+						Expect(instanceType.Overhead.SystemReserved.Memory().String()).To(Equal(wantMemory))
+					}
+				}
+			},
+				Entry("Scriptless", consts.ProvisionModeAKSScriptless),
+				Entry("AKS Machine API", consts.ProvisionModeAKSMachineAPI),
+				Entry("batched AKS Machine API", consts.ProvisionModeAKSMachineAPIHeaderBatch),
+			)
+
 			It("should return different instance type lists when LocalDNS mode changes", func() {
 				// First, get instance types with LocalDNS disabled
 				nodeClassDisabled := test.AKSNodeClass()
@@ -1755,6 +1820,8 @@ var _ = Describe("InstanceType Provider", func() {
 				}
 
 				ExpectKubeletFlags(azureEnv, customData, expectedFlags)
+				ExpectKubeReservedResources(customData, "cpu=100m", "memory=3600Mi")
+				ExpectSystemReservedResources(customData, "cpu=100m", "memory=400Mi", "ephemeral-storage=1Gi")
 				kubeletFlags := ExpectKubeletFlagsPassed(customData)
 				ExpectSoftEvictionThresholds(customData, "500Mi")
 				Expect(kubeletFlags).To(ContainSubstring("memory.available<250Mi"))
@@ -1829,6 +1896,33 @@ var _ = Describe("InstanceType Provider", func() {
 				// Customer kube-reserved values win per key; hardening omits the
 				// legacy PID reservation.
 				ExpectKubeReservedResources(customData, "cpu=250m", "memory=1024Mi")
+			})
+
+			It("should not add a managed GPU reservation for default unmanaged nodes", func() {
+				ctx = options.ToContext(
+					ctx,
+					test.Options(test.OptionsFields{
+						EnableNodeHardening: lo.ToPtr(true),
+					}),
+				)
+				nodePool.Spec.Template.Spec.Requirements = append(nodePool.Spec.Template.Spec.Requirements, karpv1.NodeSelectorRequirementWithMinValues{
+					Key:      v1.LabelInstanceTypeStable,
+					Operator: v1.NodeSelectorOpIn,
+					Values:   []string{"Standard_NC16as_T4_v3"},
+				})
+
+				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
+				pod := coretest.UnschedulablePod(coretest.PodOptions{
+					ResourceRequirements: v1.ResourceRequirements{
+						Limits: v1.ResourceList{
+							"nvidia.com/gpu": resource.MustParse("1"),
+						},
+					},
+				})
+				ExpectProvisionedAndWaitForPromises(ctx, env.Client, cluster, cloudProvider, coreProvisioner, azureEnv, pod)
+				ExpectScheduled(ctx, env.Client, pod)
+
+				ExpectSystemReservedResources(ExpectDecodedCustomData(azureEnv), "cpu=100m", "memory=400Mi", "ephemeral-storage=1Gi")
 			})
 		})
 
@@ -3072,6 +3166,42 @@ var _ = Describe("InstanceType Provider", func() {
 	})
 
 	Context("Provider List", func() {
+		DescribeTable("should apply the node-hardening memory floor without reusing incompatible cached instance types", func(provisionMode, imageFamily string, applyFloor bool) {
+			for _, memoryGiB := range []int{2, 4, 7, 8, 16} {
+				sku := withSKUCapability(fake.MakeSKU("Standard_D2s_v3"), "MemoryGB", fmt.Sprint(memoryGiB))
+				sku.Name = lo.ToPtr(fmt.Sprintf("Standard_HardeningMemory%d_v1", memoryGiB))
+				azureEnv.SKUsAPI.AdditionalSKUs = append(azureEnv.SKUsAPI.AdditionalSKUs, compute.ResourceSku(*sku))
+			}
+			Expect(azureEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
+			nodeClass.Spec.ImageFamily = lo.ToPtr(imageFamily)
+			for _, enabled := range []bool{false, true, false} {
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+					ProvisionMode:       lo.ToPtr(provisionMode),
+					EnableNodeHardening: lo.ToPtr(enabled),
+				}))
+				instanceTypes, err := azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+				Expect(err).ToNot(HaveOccurred())
+				for _, memoryGiB := range []int{2, 4, 7, 8, 16} {
+					name := fmt.Sprintf("Standard_HardeningMemory%d_v1", memoryGiB)
+					expected := memoryGiB >= 4
+					if enabled && applyFloor {
+						expected = memoryGiB >= 8
+					}
+					Expect(lo.ContainsBy(instanceTypes, func(instanceType *corecloudprovider.InstanceType) bool {
+						return instanceType.Name == name
+					})).To(Equal(expected), "SKU %s, hardening %t", name, enabled)
+				}
+			}
+		},
+			Entry("Ubuntu scriptless", consts.ProvisionModeAKSScriptless, v1beta1.Ubuntu2204ImageFamily, true),
+			Entry("Ubuntu AKS Machine API", consts.ProvisionModeAKSMachineAPI, v1beta1.Ubuntu2204ImageFamily, true),
+			Entry("Ubuntu batched AKS Machine API", consts.ProvisionModeAKSMachineAPIHeaderBatch, v1beta1.Ubuntu2204ImageFamily, true),
+			Entry("Azure Linux AKS Machine API", consts.ProvisionModeAKSMachineAPI, v1beta1.AzureLinuxImageFamily, true),
+			Entry("bootstrap client ignores hardening", consts.ProvisionModeBootstrappingClient, v1beta1.Ubuntu2204ImageFamily, false),
+			Entry("Windows AKS Machine API is unchanged", consts.ProvisionModeAKSMachineAPI, v1beta1.Windows2022ImageFamily, false),
+			Entry("Windows batched AKS Machine API is unchanged", consts.ProvisionModeAKSMachineAPIHeaderBatch, v1beta1.Windows2022ImageFamily, false),
+		)
+
 		Context("Filtering in InstanceType", func() {
 			var instanceTypes corecloudprovider.InstanceTypes
 			var err error
@@ -3240,8 +3370,47 @@ var _ = Describe("InstanceType Provider", func() {
 			var err error
 			getName := func(instanceType *corecloudprovider.InstanceType) string { return instanceType.Name }
 
+			DescribeTable("should account for managed GPU memory without reusing stale reservations", func(provisionMode string) {
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+					ProvisionMode:       lo.ToPtr(provisionMode),
+					EnableNodeHardening: lo.ToPtr(true),
+				}))
+				for _, testCase := range []struct {
+					gpu        *v1beta1.GPU
+					wantMemory string
+				}{
+					{wantMemory: "400Mi"},
+					{gpu: &v1beta1.GPU{Mode: lo.ToPtr(v1beta1.GPUModeDriver)}, wantMemory: "400Mi"},
+					{gpu: &v1beta1.GPU{Nvidia: &v1beta1.NvidiaGPU{ManagementMode: lo.ToPtr(v1beta1.ManagementModeUnmanaged)}}, wantMemory: "400Mi"},
+					{gpu: &v1beta1.GPU{Nvidia: &v1beta1.NvidiaGPU{ManagementMode: lo.ToPtr(v1beta1.ManagementModeManaged)}}, wantMemory: "976Mi"},
+					{gpu: &v1beta1.GPU{Nvidia: &v1beta1.NvidiaGPU{ManagementMode: lo.ToPtr(v1beta1.ManagementModeUnmanaged)}}, wantMemory: "400Mi"},
+					{gpu: &v1beta1.GPU{Nvidia: &v1beta1.NvidiaGPU{ManagementMode: lo.ToPtr(v1beta1.ManagementModeManaged)}}, wantMemory: "976Mi"},
+				} {
+					nodeClass.Spec.GPU = testCase.gpu
+					instanceTypes, err = azureEnv.InstanceTypesProvider.List(ctx, nodeClass)
+					Expect(err).ToNot(HaveOccurred())
+					for _, name := range []string{"Standard_NC16as_T4_v3", "Standard_D2s_v3"} {
+						instanceType := lo.FindOrElse(instanceTypes, nil, func(instanceType *corecloudprovider.InstanceType) bool {
+							return instanceType.Name == name
+						})
+						Expect(instanceType).ToNot(BeNil())
+						wantMemory := "400Mi"
+						if name == "Standard_NC16as_T4_v3" {
+							wantMemory = testCase.wantMemory
+						}
+						Expect(instanceType.Overhead.SystemReserved.Memory().String()).To(Equal(wantMemory))
+					}
+				}
+			},
+				Entry("AKS Machine API", consts.ProvisionModeAKSMachineAPI),
+				Entry("batched AKS Machine API", consts.ProvisionModeAKSMachineAPIHeaderBatch),
+			)
+
 			Context("when driverInstallation is Install (default)", func() {
 				BeforeEach(func() {
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+						EnableNodeHardening: lo.ToPtr(true),
+					}))
 					// Default nodeClass has no GPU config -> defaults to Install mode
 					nodeClassDefault := test.AKSNodeClass()
 					ExpectApplied(ctx, env.Client, nodeClassDefault)
@@ -3258,6 +3427,13 @@ var _ = Describe("InstanceType Provider", func() {
 				})
 				It("should include non-GPU SKUs", func() {
 					Expect(instanceTypes).Should(ContainElement(WithTransform(getName, Equal("Standard_D2s_v3"))))
+				})
+				It("should preserve the standard GPU system reservation when management is unset", func() {
+					instanceType := lo.FindOrElse(instanceTypes, nil, func(instanceType *corecloudprovider.InstanceType) bool {
+						return instanceType.Name == "Standard_NC16as_T4_v3"
+					})
+					Expect(instanceType).ToNot(BeNil())
+					Expect(instanceType.Overhead.SystemReserved.Memory().String()).To(Equal("400Mi"))
 				})
 			})
 
@@ -3281,6 +3457,9 @@ var _ = Describe("InstanceType Provider", func() {
 
 			Context("when mode is None", func() {
 				BeforeEach(func() {
+					ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+						EnableNodeHardening: lo.ToPtr(true),
+					}))
 					noneMode := v1beta1.GPUModeNone
 					nodeClassNone := test.AKSNodeClass()
 					nodeClassNone.Spec.GPU = &v1beta1.GPU{Mode: &noneMode}
@@ -3294,6 +3473,13 @@ var _ = Describe("InstanceType Provider", func() {
 				})
 				It("should include non-GPU SKUs", func() {
 					Expect(instanceTypes).Should(ContainElement(WithTransform(getName, Equal("Standard_D2s_v3"))))
+				})
+				It("should preserve the standard GPU system reservation", func() {
+					instanceType := lo.FindOrElse(instanceTypes, nil, func(instanceType *corecloudprovider.InstanceType) bool {
+						return instanceType.Name == "Standard_NC16as_T4_v3"
+					})
+					Expect(instanceType).ToNot(BeNil())
+					Expect(instanceType.Overhead.SystemReserved.Memory().String()).To(Equal("400Mi"))
 				})
 			})
 		})
@@ -5006,6 +5192,16 @@ func ExpectSoftEvictionThresholds(customData, memory string) {
 func ExpectKubeReservedResources(customData string, expected ...string) {
 	GinkgoHelper()
 	const prefix = "--kube-reserved="
+	kubeletFlags := ExpectKubeletFlagsPassed(customData)
+	start := strings.Index(kubeletFlags, prefix)
+	Expect(start).ToNot(Equal(-1))
+	value := strings.Fields(kubeletFlags[start+len(prefix):])[0]
+	Expect(strings.Split(value, ",")).To(ConsistOf(expected))
+}
+
+func ExpectSystemReservedResources(customData string, expected ...string) {
+	GinkgoHelper()
+	const prefix = "--system-reserved="
 	kubeletFlags := ExpectKubeletFlagsPassed(customData)
 	start := strings.Index(kubeletFlags, prefix)
 	Expect(start).ToNot(Equal(-1))
