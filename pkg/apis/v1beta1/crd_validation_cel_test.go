@@ -1006,6 +1006,83 @@ var _ = Describe("CEL/Validation", func() {
 			Entry("unspecified ImageFamily (defaults to Ubuntu) when FIPSMode is explicitly FIPS and TrustedLaunch is enabled should succeed", "", &v1beta1.FIPSModeFIPS, true, true),
 		)
 
+		DescribeTable("should restrict confidentialVM to supported image families on create and update", func(family string) {
+			for _, enabled := range []*bool{nil, lo.ToPtr(false), lo.ToPtr(true)} {
+				nodeClass := &v1beta1.AKSNodeClass{
+					ObjectMeta: metav1.ObjectMeta{Name: strings.ToLower(randomdata.SillyName())},
+					Spec: v1beta1.AKSNodeClassSpec{ImageFamily: lo.ToPtr(family), Security: &v1beta1.Security{
+						ConfidentialVM: enabled,
+						TrustedLaunch:  &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)},
+					}},
+				}
+				if family == "" {
+					nodeClass.Spec.ImageFamily = nil
+				}
+				if family != v1beta1.AzureContainerLinuxImageFamily {
+					nodeClass.Spec.Security.TrustedLaunch = nil
+				}
+				if lo.FromPtr(enabled) && family != "" && family != v1beta1.UbuntuImageFamily && family != v1beta1.Ubuntu2404ImageFamily && family != v1beta1.AzureContainerLinuxImageFamily {
+					Expect(env.Client.Create(ctx, nodeClass)).To(MatchError(ContainSubstring("security.confidentialVM is only supported for AzureContainerLinux")))
+					nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(false)
+					Expect(env.Client.Create(ctx, nodeClass)).To(Succeed())
+					nodeClass.Spec.Security.ConfidentialVM = enabled
+					Expect(env.Client.Update(ctx, nodeClass)).To(MatchError(ContainSubstring("security.confidentialVM is only supported for AzureContainerLinux")))
+				} else {
+					Expect(env.Client.Create(ctx, nodeClass)).To(Succeed())
+					Expect(nodeClass.IsConfidentialVMEnabled()).To(Equal(lo.FromPtr(enabled)))
+					Expect(env.Client.Update(ctx, nodeClass)).To(Succeed())
+				}
+			}
+		}, Entry("default family", ""), Entry("Ubuntu", v1beta1.UbuntuImageFamily),
+			Entry("Ubuntu2204", v1beta1.Ubuntu2204ImageFamily), Entry("Ubuntu2404", v1beta1.Ubuntu2404ImageFamily),
+			Entry("AzureLinux", v1beta1.AzureLinuxImageFamily), Entry("Windows2022", v1beta1.Windows2022ImageFamily),
+			Entry("Windows2025", v1beta1.Windows2025ImageFamily), Entry("AzureContainerLinux", v1beta1.AzureContainerLinuxImageFamily))
+
+		DescribeTable("should reject incompatible Ubuntu confidentialVM settings on create and update", func(family string, fips bool, trustedLaunch *v1beta1.TrustedLaunch, kata bool) {
+			nodeClass := &v1beta1.AKSNodeClass{
+				ObjectMeta: metav1.ObjectMeta{Name: strings.ToLower(randomdata.SillyName())},
+				Spec:       v1beta1.AKSNodeClassSpec{Security: &v1beta1.Security{ConfidentialVM: lo.ToPtr(true)}},
+			}
+			if family != "" {
+				nodeClass.Spec.ImageFamily = lo.ToPtr(family)
+			}
+			Expect(env.Client.Create(ctx, nodeClass)).To(Succeed())
+			if fips {
+				nodeClass.Spec.FIPSMode = lo.ToPtr(v1beta1.FIPSModeFIPS)
+			}
+			nodeClass.Spec.Security.TrustedLaunch = trustedLaunch
+			if kata {
+				nodeClass.Spec.WorkloadRuntime = lo.ToPtr(v1beta1.WorkloadRuntimeKataVMIsolation)
+			}
+			Expect(env.Client.Update(ctx, nodeClass)).ToNot(Succeed())
+			nodeClass.Name = strings.ToLower(randomdata.SillyName())
+			nodeClass.ResourceVersion = ""
+			Expect(env.Client.Create(ctx, nodeClass)).ToNot(Succeed())
+		},
+			Entry("default FIPS", "", true, nil, false),
+			Entry("Ubuntu FIPS", v1beta1.UbuntuImageFamily, true, nil, false),
+			Entry("Ubuntu2404 FIPS", v1beta1.Ubuntu2404ImageFamily, true, nil, false),
+			Entry("default vTPM", "", false, &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true)}, false),
+			Entry("Ubuntu Secure Boot", v1beta1.UbuntuImageFamily, false, &v1beta1.TrustedLaunch{SecureBoot: lo.ToPtr(true)}, false),
+			Entry("Ubuntu2404 Trusted Launch", v1beta1.Ubuntu2404ImageFamily, false, &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}, false),
+			Entry("default Kata", "", false, nil, true),
+			Entry("Ubuntu Kata", v1beta1.UbuntuImageFamily, false, nil, true),
+			Entry("Ubuntu2404 Kata", v1beta1.Ubuntu2404ImageFamily, false, nil, true),
+		)
+
+		It("should retain FIPS and explicit TrustedLaunch for AzureContainerLinux confidentialVM", func() {
+			nodeClass := &v1beta1.AKSNodeClass{
+				ObjectMeta: metav1.ObjectMeta{Name: strings.ToLower(randomdata.SillyName())},
+				Spec: v1beta1.AKSNodeClassSpec{
+					ImageFamily: lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily),
+					FIPSMode:    lo.ToPtr(v1beta1.FIPSModeFIPS),
+					Security:    &v1beta1.Security{ConfidentialVM: lo.ToPtr(true), TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}},
+				},
+			}
+			Expect(env.Client.Create(ctx, nodeClass)).To(Succeed())
+			Expect(env.Client.Update(ctx, nodeClass)).To(Succeed())
+		})
+
 		DescribeTable("should require explicit AzureContainerLinux security on create and update",
 			func(security *v1beta1.Security, valid bool) {
 				nodeClass := &v1beta1.AKSNodeClass{
@@ -1033,6 +1110,8 @@ var _ = Describe("CEL/Validation", func() {
 			Entry("only vTPM enabled", &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true)}}, false),
 			Entry("only Secure Boot enabled", &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{SecureBoot: lo.ToPtr(true)}}, false),
 			Entry("both enabled", &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}}, true),
+			Entry("confidentialVM with both enabled", &v1beta1.Security{ConfidentialVM: lo.ToPtr(true), TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)}}, true),
+			Entry("confidentialVM without UEFI", &v1beta1.Security{ConfidentialVM: lo.ToPtr(true)}, false),
 			Entry("vTPM disabled", &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(false)}}, false),
 			Entry("Secure Boot disabled", &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{SecureBoot: lo.ToPtr(false)}}, false),
 			Entry("vTPM enabled but Secure Boot disabled", &v1beta1.Security{TrustedLaunch: &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(false)}}, false),

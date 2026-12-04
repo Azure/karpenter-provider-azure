@@ -142,9 +142,12 @@ var _ = Describe("Validation Reconciler", func() {
 		)
 
 		DescribeTable("validates image family compatibility",
-			func(imageFamily, provisionMode string, useSIG bool, expectedReason string) {
+			func(imageFamily, provisionMode string, useSIG bool, expectedReason string, confidentialVM ...bool) {
 				ctx = options.ToContext(context.Background(), &options.Options{ProvisionMode: provisionMode, UseSIG: useSIG})
 				nodeClass.Spec.ImageFamily = lo.ToPtr(imageFamily)
+				if len(confidentialVM) > 0 {
+					nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(confidentialVM[0])}
+				}
 				result, err := reconciler.Reconcile(ctx, nodeClass)
 				Expect(err).ToNot(HaveOccurred())
 
@@ -168,6 +171,12 @@ var _ = Describe("Validation Reconciler", func() {
 			Entry("ACL with local scriptless and SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSScriptless, true, status.IncompatibleProvisionMode),
 			Entry("ACL with bootstrapping client without SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeBootstrappingClient, false, status.IncompatibleProvisionMode),
 			Entry("ACL with local scriptless without SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSScriptless, false, status.IncompatibleProvisionMode),
+			Entry("ACL CVM with Machine API and SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSMachineAPI, true, "", true),
+			Entry("ACL CVM with batched Machine API and SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSMachineAPIHeaderBatch, true, "", true),
+			Entry("ACL CVM with Machine API without SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSMachineAPI, false, status.SIGRequiredForAzureContainerLinux, true),
+			Entry("ACL CVM with batched Machine API without SIG", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSMachineAPIHeaderBatch, false, status.SIGRequiredForAzureContainerLinux, true),
+			Entry("ACL CVM with bootstrapping client", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeBootstrappingClient, true, status.IncompatibleProvisionMode, true),
+			Entry("ACL CVM with local scriptless", v1beta1.AzureContainerLinuxImageFamily, consts.ProvisionModeAKSScriptless, true, status.IncompatibleProvisionMode, true),
 			Entry("Ubuntu with bootstrapping client", v1beta1.UbuntuImageFamily, consts.ProvisionModeBootstrappingClient, false, ""),
 			Entry("Azure Linux with local scriptless", v1beta1.AzureLinuxImageFamily, consts.ProvisionModeAKSScriptless, false, ""),
 		)
@@ -186,6 +195,96 @@ var _ = Describe("Validation Reconciler", func() {
 					Expect(condition.Reason).To(Equal(status.SIGRequiredForAzureContainerLinux))
 				}
 			}
+		})
+	})
+
+	Context("confidential VM provision mode validation", func() {
+		DescribeTable("requires Machine API and SIG for confidential Ubuntu VMs",
+			func(provisionMode string, useSIG bool, expectedReason string) {
+				for _, family := range []string{v1beta1.UbuntuImageFamily, v1beta1.Ubuntu2404ImageFamily} {
+					ctx = options.ToContext(ctx, &options.Options{ProvisionMode: provisionMode, UseSIG: useSIG})
+					nodeClass.Spec.ImageFamily = lo.ToPtr(family)
+					nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(true)}
+					nodeClass.Status.KubernetesVersion = lo.ToPtr("1.34.0")
+					nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeKubernetesVersionReady)
+					nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeValidationSucceeded)
+
+					result, err := reconciler.Reconcile(ctx, nodeClass)
+					Expect(err).ToNot(HaveOccurred())
+					condition := nodeClass.StatusConditions().Get(v1beta1.ConditionTypeValidationSucceeded)
+					if expectedReason == "" {
+						Expect(condition.IsTrue()).To(BeTrue())
+						Expect(result.RequeueAfter).To(Equal(status.ValidationSuccessRequeueInterval))
+					} else {
+						Expect(condition.IsFalse()).To(BeTrue())
+						Expect(condition.Reason).To(Equal(expectedReason))
+						Expect(condition.Message).To(ContainSubstring("security.confidentialVM requires"))
+						if expectedReason == status.ConfidentialVMUnsupportedProvisionMode {
+							Expect(condition.Message).To(ContainSubstring("an AKS Machine API provision mode"))
+							Expect(condition.Message).To(ContainSubstring(provisionMode))
+						} else {
+							Expect(condition.Message).To(ContainSubstring("shared image gallery access (UseSIG=true)"))
+						}
+						Expect(nodeClass.StatusConditions().Root().IsFalse()).To(BeTrue())
+						Expect(result).To(Equal(reconcile.Result{}))
+					}
+				}
+			},
+			Entry("Machine API with SIG", consts.ProvisionModeAKSMachineAPI, true, ""),
+			Entry("batched Machine API with SIG", consts.ProvisionModeAKSMachineAPIHeaderBatch, true, ""),
+			Entry("Machine API with CIG", consts.ProvisionModeAKSMachineAPI, false, status.SIGRequiredForConfidentialVM),
+			Entry("batched Machine API with CIG", consts.ProvisionModeAKSMachineAPIHeaderBatch, false, status.SIGRequiredForConfidentialVM),
+			Entry("scriptless with SIG", consts.ProvisionModeAKSScriptless, true, status.ConfidentialVMUnsupportedProvisionMode),
+			Entry("scriptless with CIG", consts.ProvisionModeAKSScriptless, false, status.ConfidentialVMUnsupportedProvisionMode),
+			Entry("bootstrapping client with SIG", consts.ProvisionModeBootstrappingClient, true, status.ConfidentialVMUnsupportedProvisionMode),
+			Entry("bootstrapping client with CIG", consts.ProvisionModeBootstrappingClient, false, status.ConfidentialVMUnsupportedProvisionMode),
+		)
+
+		DescribeTable("does not restrict ordinary Ubuntu VMs",
+			func(provisionMode string) {
+				ctx = options.ToContext(ctx, &options.Options{ProvisionMode: provisionMode, UseSIG: false})
+				for _, family := range []string{v1beta1.UbuntuImageFamily, v1beta1.Ubuntu2404ImageFamily} {
+					for _, security := range []*v1beta1.Security{nil, {}, {ConfidentialVM: lo.ToPtr(false)}} {
+						nodeClass.Spec.ImageFamily = lo.ToPtr(family)
+						nodeClass.Spec.Security = security
+						nodeClass.Status.KubernetesVersion = lo.ToPtr("1.34.0")
+						nodeClass.StatusConditions().SetTrue(v1beta1.ConditionTypeKubernetesVersionReady)
+
+						result, err := reconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						Expect(result.RequeueAfter).To(Equal(status.ValidationSuccessRequeueInterval))
+						Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeValidationSucceeded).IsTrue()).To(BeTrue())
+					}
+				}
+			},
+			Entry("scriptless", consts.ProvisionModeAKSScriptless),
+			Entry("bootstrapping client", consts.ProvisionModeBootstrappingClient),
+			Entry("Machine API", consts.ProvisionModeAKSMachineAPI),
+			Entry("batched Machine API", consts.ProvisionModeAKSMachineAPIHeaderBatch),
+		)
+
+		It("recovers when SIG is enabled or confidential VM is disabled", func() {
+			ctx = options.ToContext(ctx, &options.Options{ProvisionMode: consts.ProvisionModeAKSMachineAPI})
+			nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.UbuntuImageFamily)
+			nodeClass.Spec.Security = &v1beta1.Security{ConfidentialVM: lo.ToPtr(true)}
+			for _, useSIG := range []bool{false, true, false} {
+				options.FromContext(ctx).UseSIG = useSIG
+				result, err := reconciler.Reconcile(ctx, nodeClass)
+				Expect(err).ToNot(HaveOccurred())
+				condition := nodeClass.StatusConditions().Get(v1beta1.ConditionTypeValidationSucceeded)
+				Expect(condition.IsTrue()).To(Equal(useSIG))
+				if useSIG {
+					Expect(result.RequeueAfter).To(Equal(status.ValidationSuccessRequeueInterval))
+				} else {
+					Expect(condition.Reason).To(Equal(status.SIGRequiredForConfidentialVM))
+					Expect(result).To(Equal(reconcile.Result{}))
+				}
+			}
+			nodeClass.Spec.Security.ConfidentialVM = lo.ToPtr(false)
+			result, err := reconciler.Reconcile(ctx, nodeClass)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(status.ValidationSuccessRequeueInterval))
+			Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeValidationSucceeded).IsTrue()).To(BeTrue())
 		})
 	})
 

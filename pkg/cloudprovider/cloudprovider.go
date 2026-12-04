@@ -138,6 +138,20 @@ func (c *CloudProvider) validateNodeClass(ctx context.Context, nodeClass *v1beta
 	return nil
 }
 
+func (c *CloudProvider) validateNodeClassForReuse(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, readinessErr error) error {
+	imagesReady := nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady)
+	if !options.FromContext(ctx).IsAKSMachineAPIMode() || !nodeClass.IsConfidentialVMEnabled() ||
+		!nodeClass.DeletionTimestamp.IsZero() || !imagesReady.IsFalse() ||
+		imagesReady.Reason != "ConfidentialVMImageNotFound" || imagesReady.ObservedGeneration != nodeClass.Generation {
+		return readinessErr
+	}
+	// Only image availability may be bypassed for reuse. Recomputing Ready on a private
+	// copy still rejects unhealthy or stale dependents, without changing stored status.
+	forReuse := nodeClass.DeepCopy()
+	forReuse.StatusConditions().SetTrue(v1beta1.ConditionTypeImagesReady)
+	return c.validateNodeClass(ctx, forReuse)
+}
+
 func (c *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim) (*karpv1.NodeClaim, error) {
 	nodeClass, err := nodeclaimutils.GetAKSNodeClass(ctx, c.kubeClient, nodeClaim)
 	if err != nil {
@@ -159,8 +173,11 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 			return nil, err
 		}
 	*/
-	if err = c.validateNodeClass(ctx, nodeClass); err != nil {
-		return nil, err
+	readinessErr := c.validateNodeClass(ctx, nodeClass)
+	if readinessErr != nil {
+		if err := c.validateNodeClassForReuse(ctx, nodeClass, readinessErr); err != nil {
+			return nil, err
+		}
 	}
 
 	// Filter static requirement and resource incompatibilities here. Offering availability is
@@ -171,6 +188,18 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *karpv1.NodeClaim)
 	}
 	if len(instanceTypes) == 0 {
 		return nil, cloudprovider.NewInsufficientCapacityError(fmt.Errorf("all requested instance types were unavailable during launch"))
+	}
+
+	if readinessErr != nil {
+		// Do not enter BeginCreate: its error cleanup can delete an existing machine.
+		promise, err := c.aksMachineInstanceProvider.TryReuse(ctx, nodeClass, nodeClaim, instanceTypes)
+		if err != nil {
+			return nil, toCreateError(err, "reusing AKS machine failed")
+		}
+		if promise == nil {
+			return nil, readinessErr
+		}
+		return c.nodeClaimFromAKSMachinePromise(ctx, nodeClass, nodeClaim, promise)
 	}
 
 	// Choose provider based on provision mode
@@ -226,6 +255,10 @@ func (c *CloudProvider) createAKSMachineInstance(ctx context.Context, nodeClass 
 		return nil, err
 	}
 
+	return c.nodeClaimFromAKSMachinePromise(ctx, nodeClass, nodeClaim, aksMachinePromise)
+}
+
+func (c *CloudProvider) nodeClaimFromAKSMachinePromise(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, nodeClaim *karpv1.NodeClaim, aksMachinePromise *instance.AKSMachinePromise) (*karpv1.NodeClaim, error) {
 	// Convert the AKS machine to a NodeClaim
 	newNodeClaim, err := instance.BuildNodeClaimFromAKSMachineTemplate(
 		ctx, aksMachinePromise.AKSMachineTemplate,
