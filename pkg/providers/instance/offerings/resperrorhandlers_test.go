@@ -295,6 +295,20 @@ func setupTestCases() []responseErrorTestCase {
 			expectAvailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
 			build(),
 
+		newTestCase("Request disallowed by Azure Policy marks every placement for both capacity types").
+			withInstanceType(zone1OnDemand, zone2Spot).
+			withZoneAndCapacity(testZone1, karpv1.CapacityTypeOnDemand).
+			withResponseError("RequestDisallowedByPolicy", "Resource 'aks-default-abcde' was disallowed by policy. Reasons: 'The selected virtual machine size is not allowed'.").
+			expectError(fmt.Errorf(errMsgRequestDisallowedByPolicyFmt, testInstanceName)).
+			expectReason(RequestDisallowedByPolicyReason).
+			expectUnavailable(
+				defaultTestOfferingInfo(testZone1, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone1, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+			).
+			build(),
+
 		newTestCase("SKU not available for on-demand").
 			withInstanceType(zone2OnDemand, zone3Spot).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
