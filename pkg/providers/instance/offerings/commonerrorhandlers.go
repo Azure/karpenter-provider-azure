@@ -37,6 +37,9 @@ var (
 	OverconstrainedZonalAllocationFailureReason = "OverconstrainedZonalAllocationFailure"
 	OverconstrainedAllocationFailureReason      = "OverconstrainedAllocationFailure"
 	SKUNotAvailableReason                       = "SKUNotAvailable"
+	// RequestDisallowedByPolicyReason is the Azure Resource Manager error code returned when an Azure Policy assignment denies the request,
+	// for example the built-in "Allowed virtual machine size SKUs" policy.
+	RequestDisallowedByPolicyReason = "RequestDisallowedByPolicy"
 	// InvalidAvailabilityZoneReason is the Compute error code and the normalized
 	// reporting reason for rejected SKU-zone placements from Compute and AKS Machines.
 	InvalidAvailabilityZoneReason = "InvalidAvailabilityZone"
@@ -74,6 +77,11 @@ var (
 	// SKUNotAvailableOnDemandTTL is the TTL for SKU not available errors for on-demand capacity.
 	// This generally indicates that the SKU is not available in the region. It is unlikely to resolve quickly so we set a very long TTL.
 	SKUNotAvailableOnDemandTTL = 23 * time.Hour
+	// RequestDisallowedByPolicyTTL is the TTL for offerings whose create was denied by Azure Policy.
+	// Policies that restrict VM sizes rarely change, but a deny can also come from a policy that does not look at the size at all
+	// (tags, disks, network), and would then mark every size it is tried with. Keep the TTL short enough that fixing the policy
+	// takes effect without a long wait, and long enough that the next launches try other sizes first.
+	RequestDisallowedByPolicyTTL = 30 * time.Minute
 )
 
 type errorHandle func(ctx context.Context, unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings, sku *skewer.SKU, instanceType *corecloudprovider.InstanceType, zone, capacityType, errorCode, errorMessage string) error
@@ -238,6 +246,33 @@ func handleSKUNotAvailableError(
 		zone,
 		capacityType)
 	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, err.Error())
+}
+
+// handleRequestDisallowedByPolicyError marks the exact SKU unavailable in every zone it is offered in, for both
+// capacity types and every capacity reservation group, because an Azure Policy deny does not depend on any of them.
+// Unlike capacity errors, the deny says nothing about other sizes in the same family: a policy that allows only some
+// sizes can deny Standard_D2s_v3 and allow Standard_D4s_v3, so the family is not marked.
+// The Azure message is kept in the returned error, since it names the policy that denied the create and is often
+// the only way to tell what needs to change.
+func handleRequestDisallowedByPolicyError(
+	ctx context.Context,
+	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,
+	_ *skewer.SKU,
+	instanceType *corecloudprovider.InstanceType,
+	_,
+	_,
+	_,
+	errorMessage string,
+) error {
+	zonesToBlock := make(map[string]struct{})
+	for _, offering := range instanceType.Offerings {
+		zonesToBlock[getOfferingZone(offering)] = struct{}{}
+	}
+	for zone := range zonesToBlock {
+		unavailableOfferings.MarkSKUZoneUnavailableWithTTL(ctx, RequestDisallowedByPolicyReason, instanceType.Name, zone, RequestDisallowedByPolicyTTL)
+	}
+	summary := fmt.Sprintf("creating instance type %s was denied by Azure Policy (%s), will try another instance type", instanceType.Name, RequestDisallowedByPolicyReason)
+	return corecloudprovider.NewCreateError(fmt.Errorf("%s: %s", summary, errorMessage), RequestDisallowedByPolicyReason, summary)
 }
 
 func handleInvalidAvailabilityZoneError(
