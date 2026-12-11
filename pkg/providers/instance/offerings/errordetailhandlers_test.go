@@ -242,7 +242,7 @@ func setupErrorDetailTestCases() []errorDetailTestCase {
 			expectAvailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
 			build(),
 
-		newErrorDetailTestCase("Request disallowed by Azure Policy marks every placement for both capacity types").
+		newErrorDetailTestCase("Request disallowed by Azure Policy marks the exact SKU in every placement for both capacity types").
 			withInstanceType(zone1OnDemand, zone2Spot).
 			withZoneAndCapacity(testZone1, karpv1.CapacityTypeOnDemand).
 			withErrorDetail("RequestDisallowedByPolicy", "Resource 'aks-default-abcde' was disallowed by policy. Reasons: 'The selected virtual machine size is not allowed'.").
@@ -254,6 +254,8 @@ func setupErrorDetailTestCases() []errorDetailTestCase {
 				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
 				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
 			).
+			// The deny is for this exact size: a larger size in the same family may be allowed by the policy.
+			expectAvailable(offeringInformation(testZone1, karpv1.CapacityTypeOnDemand, "Standard_D4s_v3", "D4s_v3", testInstanceFamilyName, "4")).
 			build(),
 
 		newErrorDetailTestCase("SKU not available for on-demand").

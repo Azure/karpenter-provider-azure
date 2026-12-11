@@ -248,21 +248,31 @@ func handleSKUNotAvailableError(
 	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, err.Error())
 }
 
-// handleRequestDisallowedByPolicyError marks the SKU unavailable in every placement for both capacity types,
-// because an Azure Policy deny does not depend on the zone or on spot versus on-demand.
+// handleRequestDisallowedByPolicyError marks the exact SKU unavailable in every zone it is offered in, for both
+// capacity types and every capacity reservation group, because an Azure Policy deny does not depend on any of them.
+// Unlike capacity errors, the deny says nothing about other sizes in the same family: a policy that allows only some
+// sizes can deny Standard_D2s_v3 and allow Standard_D4s_v3, so the family is not marked.
+// The Azure message is kept in the returned error, since it names the policy that denied the create and is often
+// the only way to tell what needs to change.
 func handleRequestDisallowedByPolicyError(
 	ctx context.Context,
 	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,
-	sku *skewer.SKU,
+	_ *skewer.SKU,
 	instanceType *corecloudprovider.InstanceType,
 	_,
 	_,
 	_,
-	_ string,
+	errorMessage string,
 ) error {
-	markAllPlacementsUnavailableForBothCapacityTypes(ctx, unavailableOfferings, sku, instanceType, RequestDisallowedByPolicyReason, RequestDisallowedByPolicyTTL)
-	err := fmt.Errorf("creating instance type %s was denied by Azure Policy (%s), will try another instance type", instanceType.Name, RequestDisallowedByPolicyReason)
-	return corecloudprovider.NewCreateError(err, RequestDisallowedByPolicyReason, err.Error())
+	zonesToBlock := make(map[string]struct{})
+	for _, offering := range instanceType.Offerings {
+		zonesToBlock[getOfferingZone(offering)] = struct{}{}
+	}
+	for zone := range zonesToBlock {
+		unavailableOfferings.MarkSKUZoneUnavailableWithTTL(ctx, RequestDisallowedByPolicyReason, instanceType.Name, zone, RequestDisallowedByPolicyTTL)
+	}
+	summary := fmt.Sprintf("creating instance type %s was denied by Azure Policy (%s), will try another instance type", instanceType.Name, RequestDisallowedByPolicyReason)
+	return corecloudprovider.NewCreateError(fmt.Errorf("%s: %s", summary, errorMessage), RequestDisallowedByPolicyReason, summary)
 }
 
 func handleInvalidAvailabilityZoneError(
