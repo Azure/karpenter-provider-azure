@@ -115,6 +115,8 @@ var _ = Describe("Hash", func() {
 		Entry("Kubelet.EvictionSoftGracePeriod.NodeFsAvailable", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{Kubelet: &v1beta1.KubeletConfiguration{EvictionSoftGracePeriod: &v1beta1.EvictionSoftGracePeriod{NodeFsAvailable: lo.ToPtr(karpv1.MustParseNillableDuration("90s"))}}}}),
 		Entry("Kubelet.EvictionSoftGracePeriod.NodeFsInodesFree", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{Kubelet: &v1beta1.KubeletConfiguration{EvictionSoftGracePeriod: &v1beta1.EvictionSoftGracePeriod{NodeFsInodesFree: lo.ToPtr(karpv1.MustParseNillableDuration("90s"))}}}}),
 		Entry("Kubelet.EvictionMaxPodGracePeriod", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{Kubelet: &v1beta1.KubeletConfiguration{EvictionMaxPodGracePeriod: lo.ToPtr(int32(60))}}}),
+		Entry("Kubelet.SerializeImagePulls true", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{Kubelet: &v1beta1.KubeletConfiguration{SerializeImagePulls: lo.ToPtr(true)}}}),
+		Entry("Kubelet.SerializeImagePulls false", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{Kubelet: &v1beta1.KubeletConfiguration{SerializeImagePulls: lo.ToPtr(false)}}}),
 		Entry("MaxPods", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{MaxPods: lo.ToPtr(int32(200))}}),
 		Entry("CapacityReservation", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{CapacityReservation: &v1beta1.CapacityReservationConfiguration{GroupID: lo.ToPtr("/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/rg/providers/Microsoft.Compute/capacityReservationGroups/crg")}}}),
 		Entry("LocalDNS.Mode", v1beta1.AKSNodeClass{Spec: v1beta1.AKSNodeClassSpec{LocalDNS: &v1beta1.LocalDNS{Mode: v1beta1.LocalDNSModeRequired}}}),

@@ -613,6 +613,11 @@ type KubeletConfiguration struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	EvictionMaxPodGracePeriod *int32 `json:"evictionMaxPodGracePeriod,omitempty"`
+	// serializeImagePulls pulls images one at a time when true, in parallel when false.
+	// Unset follows AKS: parallel from Kubernetes 1.31, serial before.
+	// Only the aksscriptless provision mode applies it; other modes use the AKS default.
+	// +optional
+	SerializeImagePulls *bool `json:"serializeImagePulls,omitempty"`
 }
 
 // KubeReserved defines resources reserved for Kubernetes system daemons.

@@ -441,6 +441,9 @@ func kubeletConfigToMap(kubeletConfig *KubeletConfiguration) map[string]string {
 	if kubeletConfig.ImageGCLowThresholdPercent != nil {
 		args["--image-gc-low-threshold"] = fmt.Sprintf("%d", lo.FromPtr(kubeletConfig.ImageGCLowThresholdPercent))
 	}
+	if kubeletConfig.SerializeImagePulls != nil {
+		args["--serialize-image-pulls"] = fmt.Sprintf("%t", lo.FromPtr(kubeletConfig.SerializeImagePulls))
+	}
 	if kubeletConfig.CPUCFSQuota != nil {
 		args["--cpu-cfs-quota"] = fmt.Sprintf("%t", lo.FromPtr(kubeletConfig.CPUCFSQuota))
 	}

@@ -182,24 +182,35 @@ func TestBaseKubeletFlagsHardEviction(t *testing.T) {
 
 func TestKubeletFlagsSerializeImagePulls(t *testing.T) {
 	cases := []struct {
-		version  string
-		parallel bool
+		version             string
+		serializeImagePulls *bool
+		expected            string // "": flag absent
 	}{
-		{version: "1.30.9", parallel: false},
-		{version: "1.31.0", parallel: true},
-		{version: "1.37.2", parallel: true},
+		{version: "1.30.9", expected: ""},
+		{version: "1.31.0", expected: "false"},
+		{version: "1.37.2", expected: "false"},
+		{version: "1.30.9", serializeImagePulls: lo.ToPtr(true), expected: "true"},
+		{version: "1.30.9", serializeImagePulls: lo.ToPtr(false), expected: "false"},
+		{version: "1.31.0", serializeImagePulls: lo.ToPtr(true), expected: "true"},
+		{version: "1.31.0", serializeImagePulls: lo.ToPtr(false), expected: "false"},
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.version, func(t *testing.T) {
+		setting := "unset"
+		opts := Options{CABundle: lo.ToPtr("")}
+		if tc.serializeImagePulls != nil {
+			setting = fmt.Sprintf("%t", *tc.serializeImagePulls)
+			opts.KubeletConfig = &KubeletConfiguration{KubeletConfiguration: v1beta1.KubeletConfiguration{SerializeImagePulls: tc.serializeImagePulls}}
+		}
+		t.Run(tc.version+"/serializeImagePulls="+setting, func(t *testing.T) {
 			g := NewWithT(t)
 			nbv := getStaticNodeBootstrapVars()
-			AKS{Options: Options{CABundle: lo.ToPtr("")}, Arch: "amd64", KubernetesVersion: tc.version}.applyOptions(nbv)
+			AKS{Options: opts, Arch: "amd64", KubernetesVersion: tc.version}.applyOptions(nbv)
 
-			if tc.parallel {
-				g.Expect(strings.Fields(nbv.KubeletFlags)).To(ContainElement("--serialize-image-pulls=false"))
-			} else {
+			if tc.expected == "" {
 				g.Expect(nbv.KubeletFlags).ToNot(ContainSubstring("--serialize-image-pulls"))
+			} else {
+				g.Expect(strings.Fields(nbv.KubeletFlags)).To(ContainElement("--serialize-image-pulls=" + tc.expected))
 			}
 		})
 	}
