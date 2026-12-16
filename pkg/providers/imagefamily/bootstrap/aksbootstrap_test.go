@@ -180,6 +180,31 @@ func TestBaseKubeletFlagsHardEviction(t *testing.T) {
 	))
 }
 
+func TestKubeletFlagsSerializeImagePulls(t *testing.T) {
+	cases := []struct {
+		version  string
+		parallel bool
+	}{
+		{version: "1.30.9", parallel: false},
+		{version: "1.31.0", parallel: true},
+		{version: "1.37.2", parallel: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.version, func(t *testing.T) {
+			g := NewWithT(t)
+			nbv := getStaticNodeBootstrapVars()
+			AKS{Options: Options{CABundle: lo.ToPtr("")}, Arch: "amd64", KubernetesVersion: tc.version}.applyOptions(nbv)
+
+			if tc.parallel {
+				g.Expect(strings.Fields(nbv.KubeletFlags)).To(ContainElement("--serialize-image-pulls=false"))
+			} else {
+				g.Expect(nbv.KubeletFlags).ToNot(ContainSubstring("--serialize-image-pulls"))
+			}
+		})
+	}
+}
+
 func TestKubeletConfigMap(t *testing.T) {
 	kubeletConfiguration := KubeletConfiguration{
 		KubeletConfiguration: v1beta1.KubeletConfiguration{

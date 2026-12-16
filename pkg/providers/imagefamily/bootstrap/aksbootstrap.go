@@ -351,6 +351,10 @@ func (a AKS) applyOptions(nbv *NodeBootstrapVariables) {
 	if minorVersion < 31 {
 		kubeletFlagsBase["--keep-terminated-pod-volumes"] = "false"
 	}
+	if minorVersion >= 31 {
+		// Parallel image pulls, as on AKS from 1.31 (Azure/AKS#4499).
+		kubeletFlagsBase["--serialize-image-pulls"] = "false"
+	}
 	if minorVersion >= 34 {
 		delete(kubeletFlagsBase, "--cloud-config")
 	}
