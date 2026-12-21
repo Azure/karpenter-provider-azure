@@ -83,6 +83,13 @@ func NewResponseErrorHandler(unavailableOfferings *cache.UnavailableOfferings) *
 				match:  sdkerrors.RegionalQuotaHasBeenReached,
 				handle: handleRegionalQuotaError,
 			},
+			{
+				match: func(err error) bool {
+					var responseError *azcore.ResponseError
+					return errors.As(err, &responseError) && responseError.ErrorCode == RequestDisallowedByPolicyReason
+				},
+				handle: handleRequestDisallowedByPolicyError,
+			},
 		},
 	}
 }

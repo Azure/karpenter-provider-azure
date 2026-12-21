@@ -85,6 +85,12 @@ func NewErrorDetailHandler(unavailableOfferings *cache.UnavailableOfferings) *Er
 				match:  sdkerrors.RegionalQuotaHasBeenReachedInErrorDetail,
 				handle: handleRegionalQuotaError,
 			},
+			{
+				match: func(detail armcontainerservice.ErrorDetail) bool {
+					return lo.FromPtr(detail.Code) == RequestDisallowedByPolicyReason
+				},
+				handle: handleRequestDisallowedByPolicyError,
+			},
 		},
 	}
 }
