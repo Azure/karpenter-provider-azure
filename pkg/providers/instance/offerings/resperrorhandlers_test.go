@@ -27,10 +27,12 @@ import (
 
 	sdkerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
 	"github.com/Azure/skewer"
 	. "github.com/onsi/gomega"
+	"github.com/samber/lo"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
@@ -295,7 +297,7 @@ func setupTestCases() []responseErrorTestCase {
 			expectAvailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
 			build(),
 
-		newTestCase("Request disallowed by Azure Policy marks every placement for both capacity types").
+		newTestCase("Request disallowed by Azure Policy marks the exact SKU in every placement for both capacity types").
 			withInstanceType(zone1OnDemand, zone2Spot).
 			withZoneAndCapacity(testZone1, karpv1.CapacityTypeOnDemand).
 			withResponseError("RequestDisallowedByPolicy", "Resource 'aks-default-abcde' was disallowed by policy. Reasons: 'The selected virtual machine size is not allowed'.").
@@ -307,6 +309,19 @@ func setupTestCases() []responseErrorTestCase {
 				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
 				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
 			).
+			// The deny is for this exact size: a larger size in the same family may be allowed by the policy.
+			expectAvailable(offeringInformation(testZone1, karpv1.CapacityTypeOnDemand, "Standard_D4s_v3", "D4s_v3", testInstanceFamilyName, "4")).
+			build(),
+
+		newTestCase("Request disallowed by Azure Policy inside a capacity reservation group applies to every group").
+			withInstanceType(zone1OnDemand).
+			withZoneAndCapacity(testZone1, karpv1.CapacityTypeOnDemand).
+			withCapacityReservationGroup(testCapacityReservationGroupID).
+			withResponseError("RequestDisallowedByPolicy", "Resource was disallowed by policy.").
+			expectError(fmt.Errorf(errMsgRequestDisallowedByPolicyFmt, testInstanceName)).
+			expectReason(RequestDisallowedByPolicyReason).
+			expectSharedAcrossGroups().
+			expectUnavailable(defaultTestOfferingInfo(testZone1, karpv1.CapacityTypeOnDemand)).
 			build(),
 
 		newTestCase("SKU not available for on-demand").
@@ -458,4 +473,27 @@ func TestHandleWrappedInvalidAvailabilityZone(t *testing.T) {
 			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
 		},
 		[]offeringToCheck{defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand)})
+}
+
+// The Azure Policy message names the policy that denied the create, so it must survive in the returned error
+// on both dispatch paths, while the NodeClaim condition message stays short.
+func TestRequestDisallowedByPolicyKeepsAzureMessage(t *testing.T) {
+	const policyMessage = "Resource 'aks-default-abcde' was disallowed by policy. Policy identifiers: 'Allowed virtual machine size SKUs'."
+	instanceType := createInstanceType(zone1OnDemand)
+
+	respErr := newTestResponseErrorHandling().Handle(t.Context(), createDefaultTestSKU(), instanceType, testZone1, karpv1.CapacityTypeOnDemand, "",
+		createResponseError("RequestDisallowedByPolicy", policyMessage))
+	detailErr := newTestErrorDetailHandling().Handle(t.Context(), createDefaultTestSKU(), instanceType, testZone1, karpv1.CapacityTypeOnDemand, "",
+		armcontainerservice.ErrorDetail{Code: lo.ToPtr("RequestDisallowedByPolicy"), Message: lo.ToPtr(policyMessage)})
+
+	for name, err := range map[string]error{"response error": respErr, "error detail": detailErr} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).To(ContainSubstring("Allowed virtual machine size SKUs"))
+			var ce *cloudprovider.CreateError
+			g.Expect(errors.As(err, &ce)).To(BeTrue())
+			g.Expect(ce.ConditionMessage).To(Equal(fmt.Sprintf(errMsgRequestDisallowedByPolicyFmt, testInstanceName)))
+		})
+	}
 }
