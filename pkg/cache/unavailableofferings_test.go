@@ -456,38 +456,6 @@ func verifyExactUnavailableScope(t *testing.T, scope, groupID string) {
 	}
 }
 
-func TestUnavailableOfferings_MarkExactUnavailablePreservesLongestTTL(t *testing.T) {
-	const groupID = "/subscriptions/1234/resourceGroups/rg/providers/Microsoft.Compute/capacityReservationGroups/crg"
-	sku := createTestSKU("Standard_NV8as_v4", "standardNVasv4Family", "NV8as_v4", 8)
-	key := singleInstanceKey(capacityReservationGroupScope(groupID), sku.GetName(), "westus-1", karpv1.CapacityTypeOnDemand)
-
-	t.Run("short exact mark does not replace a stronger exclusion", func(t *testing.T) {
-		u := NewUnavailableOfferings()
-		view := u.ForCapacityReservationGroup(groupID)
-		view.MarkUnavailableWithTTL(t.Context(), "strong reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, 23*time.Hour)
-		_, strongExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
-
-		view.MarkExactUnavailableWithTTL(t.Context(), "short reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, time.Hour)
-		_, observedExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
-		if !observedExpiration.Equal(strongExpiration) {
-			t.Fatalf("expected the stronger expiration %s to be preserved, got %s", strongExpiration, observedExpiration)
-		}
-	})
-
-	t.Run("strong exclusion extends a short exact mark", func(t *testing.T) {
-		u := NewUnavailableOfferings()
-		view := u.ForCapacityReservationGroup(groupID)
-		view.MarkExactUnavailableWithTTL(t.Context(), "short reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, time.Hour)
-		_, shortExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
-
-		view.MarkUnavailableWithTTL(t.Context(), "strong reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, 23*time.Hour)
-		_, observedExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
-		if !observedExpiration.After(shortExpiration) {
-			t.Fatalf("expected the stronger exclusion to extend %s, got %s", shortExpiration, observedExpiration)
-		}
-	})
-}
-
 // Each member of a group is a separately reserved block, so a failure on one size must not
 // suppress a larger sibling the user has also reserved.
 func TestUnavailableOfferings_CapacityReservationGroupDoesNotWidenByFamily(t *testing.T) {

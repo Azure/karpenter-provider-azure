@@ -297,22 +297,14 @@ func (u *UnavailableOfferings) markExactUnavailableWithTTL(ctx context.Context, 
 	defer u.mu.Unlock()
 	instanceType := sku.GetName()
 	wasUnavailable := u.isUnavailable(scope, sku, zone, capacityType)
-	log.FromContext(ctx).V(1).Info("removing exact offering from offerings",
+	log.FromContext(ctx).V(1).Info("removing offering from offerings",
 		"unavailable", unavailableReason,
 		logging.InstanceType, instanceType,
 		"zone", zone,
 		"capacity-type", capacityType,
 		"capacity-reservation-group", string(scope),
 		"ttl", ttl)
-	key := singleInstanceKey(scope, instanceType, zone, capacityType)
-	_, expiration, found := u.singleOfferingCache.GetWithExpiration(key)
-	shouldSet := !found
-	if found && !expiration.IsZero() {
-		shouldSet = ttl == cache.NoExpiration || !expiration.After(time.Now().Add(ttl))
-	}
-	if shouldSet {
-		u.singleOfferingCache.Set(key, struct{}{}, ttl)
-	}
+	u.singleOfferingCache.Set(singleInstanceKey(scope, instanceType, zone, capacityType), struct{}{}, ttl)
 	if !wasUnavailable {
 		u.seqNum.Add(1)
 	}

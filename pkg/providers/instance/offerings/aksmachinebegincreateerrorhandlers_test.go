@@ -19,7 +19,6 @@ package offerings
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
@@ -297,17 +296,6 @@ func TestHandleMachineAPISyncErrors(t *testing.T) {
 			assertHandledError(t, err, tc.expectedErr, tc.expectedReason)
 			assertOfferingsState(t, handler.unavailableOfferings, tc.capacityReservationGroupID, tc.he.Code == aksMachineAvailabilityZoneNotSupportedCode, tc.expectedUnavailableOfferingsInformation, tc.expectedAvailableOfferingsInformation)
 		})
-	}
-}
-
-func TestHandleHardwareClusterMachineSyncErrorPreservesAzureDiagnostic(t *testing.T) {
-	handler := newTestAKSMachineBeginCreateErrorHandler()
-	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
-
-	err := handler.Handle(t.Context(), createDefaultTestSKU(), createInstanceType(zone2OnDemand),
-		testZone2, karpv1.CapacityTypeOnDemand, "", &HandlableError{Code: "InvalidParameter", Message: message})
-	if err == nil || !strings.Contains(err.Error(), "InvalidParameter") || !strings.Contains(err.Error(), message) {
-		t.Fatalf("expected the returned error to preserve the Azure code and message, got %v", err)
 	}
 }
 

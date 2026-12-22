@@ -283,9 +283,8 @@ func handleVMSizeUnavailableInHardwareClustersError(
 		return nil
 	}
 	unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, zone, capacityType, AllocationFailureTTL)
-	conditionMessage := fmt.Sprintf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", instanceType.Name)
-	err := fmt.Errorf("%s: Azure error %s: %s", conditionMessage, errorCode, errorMessage)
-	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, conditionMessage)
+	err := fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", instanceType.Name)
+	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, err.Error())
 }
 
 // For zonal allocation failure, we will mark all instance types from this SKU family that have >= CPU count as the one that hit the error in this zone

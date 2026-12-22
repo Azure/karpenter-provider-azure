@@ -19,7 +19,6 @@ package offerings
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
@@ -417,19 +416,6 @@ func TestHandleErrorDetails(t *testing.T) {
 			assertHandledError(t, err, tc.expectedErr, tc.expectedReason)
 			assertOfferingsState(t, provider.UnavailableOfferings, tc.capacityReservationGroupID, tc.expectedSharedAcrossGroups, tc.expectedUnavailableOfferingsInformation, tc.expectedAvailableOfferingsInformation)
 		})
-	}
-}
-
-func TestHandleHardwareClusterErrorDetailPreservesAzureDiagnostic(t *testing.T) {
-	provider := newTestErrorDetailHandling()
-	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
-	detail := createErrorDetail("InvalidParameter", message)
-	detail.Target = lo.ToPtr("vmSize")
-
-	err := provider.Handle(t.Context(), createDefaultTestSKU(), createInstanceType(zone2OnDemand),
-		testZone2, karpv1.CapacityTypeOnDemand, "", detail)
-	if err == nil || !strings.Contains(err.Error(), "InvalidParameter") || !strings.Contains(err.Error(), message) {
-		t.Fatalf("expected the returned error to preserve the Azure code and message, got %v", err)
 	}
 }
 
