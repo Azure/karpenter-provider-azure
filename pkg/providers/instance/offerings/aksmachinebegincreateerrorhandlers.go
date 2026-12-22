@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 
+	sdkerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/skewer"
@@ -80,7 +81,7 @@ func NewAKSMachineBeginCreateErrorHandler(unavailableOfferings *cache.Unavailabl
 			},
 			{
 				match: func(he *HandlableError) bool {
-					return he != nil && isVMSizeUnavailableInHardwareClusters(he.Code, he.Message)
+					return he != nil && len(sdkerrors.ParseVMSizeUnavailableInHardwareClustersError(he.Code, he.Message)) > 0
 				},
 				handle: handleVMSizeUnavailableInHardwareClustersError,
 			},

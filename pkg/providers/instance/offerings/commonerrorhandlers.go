@@ -19,10 +19,10 @@ package offerings
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
+	sdkerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
 	"github.com/Azure/skewer"
@@ -77,19 +77,9 @@ var (
 	SKUNotAvailableOnDemandTTL = 23 * time.Hour
 )
 
-const invalidParameterErrorCode = "InvalidParameter"
-
-// Capture the SKU and unavailability clause together. Formatted Azure responses can contain
-// multiple messages, whose independent fragments must not be combined into one classification.
-var vmSizeUnavailableInHardwareClustersPattern = regexp.MustCompile(`(?i)the requested vm size '([^']+)' is not available in the hardware clusters the vm can be allocated in`)
-
-func isVMSizeUnavailableInHardwareClusters(errorCode, errorMessage string) bool {
-	return errorCode == invalidParameterErrorCode && vmSizeUnavailableInHardwareClustersPattern.MatchString(errorMessage)
-}
-
-func errorNamesVMSize(errorMessage, vmSize string) bool {
-	for _, match := range vmSizeUnavailableInHardwareClustersPattern.FindAllStringSubmatch(errorMessage, -1) {
-		if len(match) == 2 && strings.EqualFold(match[1], vmSize) {
+func errorNamesVMSize(errorCode, errorMessage, vmSize string) bool {
+	for _, parsedVMSize := range sdkerrors.ParseVMSizeUnavailableInHardwareClustersError(errorCode, errorMessage) {
+		if strings.EqualFold(parsedVMSize, vmSize) {
 			return true
 		}
 	}
@@ -289,7 +279,7 @@ func handleVMSizeUnavailableInHardwareClustersError(
 	errorCode,
 	errorMessage string,
 ) error {
-	if !errorNamesVMSize(errorMessage, sku.GetName()) {
+	if !errorNamesVMSize(errorCode, errorMessage, sku.GetName()) {
 		return nil
 	}
 	unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, zone, capacityType, AllocationFailureTTL)

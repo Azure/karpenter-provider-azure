@@ -272,6 +272,20 @@ func setupTestCases() []responseErrorTestCase {
 			withResponseError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' uses an unsupported disk configuration. The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
+		newTestCase("Multiple unavailable sizes include the attempted VM size").
+			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", fmt.Sprintf("The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in. The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
+			expectAvailable(
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+			).
+			build(),
 		newTestCase("Unrelated InvalidParameter is not handled").
 			withInstanceType(zone2OnDemand, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
