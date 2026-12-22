@@ -19,6 +19,7 @@ package offerings
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -75,6 +76,25 @@ var (
 	// This generally indicates that the SKU is not available in the region. It is unlikely to resolve quickly so we set a very long TTL.
 	SKUNotAvailableOnDemandTTL = 23 * time.Hour
 )
+
+const invalidParameterErrorCode = "InvalidParameter"
+
+// Capture the SKU and unavailability clause together. Formatted Azure responses can contain
+// multiple messages, whose independent fragments must not be combined into one classification.
+var vmSizeUnavailableInHardwareClustersPattern = regexp.MustCompile(`(?i)the requested vm size '([^']+)' is not available in the hardware clusters the vm can be allocated in`)
+
+func isVMSizeUnavailableInHardwareClusters(errorCode, errorMessage string) bool {
+	return errorCode == invalidParameterErrorCode && vmSizeUnavailableInHardwareClustersPattern.MatchString(errorMessage)
+}
+
+func errorNamesVMSize(errorMessage, vmSize string) bool {
+	for _, match := range vmSizeUnavailableInHardwareClustersPattern.FindAllStringSubmatch(errorMessage, -1) {
+		if len(match) == 2 && strings.EqualFold(match[1], vmSize) {
+			return true
+		}
+	}
+	return false
+}
 
 type errorHandle func(ctx context.Context, unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings, sku *skewer.SKU, instanceType *corecloudprovider.InstanceType, zone, capacityType, errorCode, errorMessage string) error
 
@@ -257,6 +277,25 @@ func handleInvalidAvailabilityZoneError(
 	unavailableOfferings.MarkSKUZoneUnavailableWithTTL(ctx, InvalidAvailabilityZoneReason, instanceType.Name, zone, InvalidAvailabilityZoneTTL)
 	err := fmt.Errorf("availability zone %s is not supported for instance type %s (will try another available placement)", zone, instanceType.Name)
 	return corecloudprovider.NewCreateError(err, InvalidAvailabilityZoneReason, err.Error())
+}
+
+func handleVMSizeUnavailableInHardwareClustersError(
+	ctx context.Context,
+	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,
+	sku *skewer.SKU,
+	instanceType *corecloudprovider.InstanceType,
+	zone,
+	capacityType,
+	errorCode,
+	errorMessage string,
+) error {
+	if !errorNamesVMSize(errorMessage, sku.GetName()) {
+		return nil
+	}
+	unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, zone, capacityType, AllocationFailureTTL)
+	conditionMessage := fmt.Sprintf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", instanceType.Name)
+	err := fmt.Errorf("%s: Azure error %s: %s", conditionMessage, errorCode, errorMessage)
+	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, conditionMessage)
 }
 
 // For zonal allocation failure, we will mark all instance types from this SKU family that have >= CPU count as the one that hit the error in this zone

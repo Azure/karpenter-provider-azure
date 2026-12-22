@@ -239,6 +239,45 @@ func setupTestCases() []responseErrorTestCase {
 			withResponseError("BadRequest", "InvalidAvailabilityZone").
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
+		newTestCase("VM size unavailable in eligible hardware clusters for reserved capacity").
+			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withCapacityReservationGroup(testCapacityReservationGroupID).
+			withResponseError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
+			expectAvailable(
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+			).
+			build(),
+		newTestCase("Hardware-cluster wording with another error code is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("BadRequest", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newTestCase("Hardware-cluster error naming another VM size is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", "The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newTestCase("Attempted VM size mentioned separately from another unavailable size is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' uses an unsupported disk configuration. The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newTestCase("Unrelated InvalidParameter is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", "The selected VM size does not support the requested disk configuration.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
 		newTestCase("Response error is nil").
 			withEmptyInstanceType().
 			withZoneAndCapacity("", karpv1.CapacityTypeOnDemand).
@@ -444,4 +483,24 @@ func TestHandleWrappedInvalidAvailabilityZone(t *testing.T) {
 			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
 		},
 		[]offeringToCheck{defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand)})
+}
+
+func TestHandleWrappedVMSizeUnavailableInHardwareClusters(t *testing.T) {
+	provider := newTestResponseErrorHandling()
+	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in. The sizes available are: .", testInstanceName)
+	err := provider.Handle(t.Context(), createDefaultTestSKU(), createCommonErrorInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
+		testZone2, karpv1.CapacityTypeOnDemand, "", fmt.Errorf("creating VM: %w", createResponseError("InvalidParameter", message)))
+
+	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
+	if err == nil || !strings.Contains(err.Error(), message) {
+		t.Fatalf("expected the returned error to preserve the Azure diagnostic, got %v", err)
+	}
+	assertOfferingsState(t, provider.UnavailableOfferings, "", false,
+		[]offeringToCheck{defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)},
+		[]offeringToCheck{
+			offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+			defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+			defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+		})
 }

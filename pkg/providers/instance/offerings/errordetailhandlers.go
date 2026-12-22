@@ -18,6 +18,7 @@ package offerings
 
 import (
 	"context"
+	"strings"
 
 	sdkerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
@@ -52,6 +53,13 @@ func NewErrorDetailHandler(unavailableOfferings *cache.UnavailableOfferings) *Er
 					return lo.FromPtr(detail.Code) == InvalidAvailabilityZoneReason
 				},
 				handle: handleInvalidAvailabilityZoneError,
+			},
+			{
+				match: func(detail armcontainerservice.ErrorDetail) bool {
+					return strings.EqualFold(lo.FromPtr(detail.Target), "vmSize") &&
+						isVMSizeUnavailableInHardwareClusters(lo.FromPtr(detail.Code), lo.FromPtr(detail.Message))
+				},
+				handle: handleVMSizeUnavailableInHardwareClustersError,
 			},
 			{
 				match:  sdkerrors.LowPriorityQuotaHasBeenReachedInErrorDetail,

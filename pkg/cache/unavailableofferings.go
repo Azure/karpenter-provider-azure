@@ -281,6 +281,47 @@ func (v *CapacityReservationGroupUnavailableOfferings) MarkSpotUnavailableWithTT
 	v.offerings.MarkSpotUnavailableWithTTL(ctx, ttl)
 }
 
+// MarkExactUnavailableWithTTL marks only the specified SKU, zone, capacity type, and
+// reservation scope unavailable. It does not widen the failure to the VM family.
+func (u *UnavailableOfferings) MarkExactUnavailableWithTTL(ctx context.Context, unavailableReason string, sku *skewer.SKU, zone, capacityType string, ttl time.Duration) {
+	u.markExactUnavailableWithTTL(ctx, unreservedScope, unavailableReason, sku, zone, capacityType, ttl)
+}
+
+// MarkExactUnavailableWithTTL marks only the specified offering unavailable for this view.
+func (v *CapacityReservationGroupUnavailableOfferings) MarkExactUnavailableWithTTL(ctx context.Context, unavailableReason string, sku *skewer.SKU, zone, capacityType string, ttl time.Duration) {
+	v.offerings.markExactUnavailableWithTTL(ctx, v.scope, unavailableReason, sku, zone, capacityType, ttl)
+}
+
+func (u *UnavailableOfferings) markExactUnavailableWithTTL(ctx context.Context, scope unavailableOfferingsScope, unavailableReason string, sku *skewer.SKU, zone, capacityType string, ttl time.Duration) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	instanceType := sku.GetName()
+	wasUnavailable := u.isUnavailable(scope, sku, zone, capacityType)
+	log.FromContext(ctx).V(1).Info("removing exact offering from offerings",
+		"unavailable", unavailableReason,
+		logging.InstanceType, instanceType,
+		"zone", zone,
+		"capacity-type", capacityType,
+		"capacity-reservation-group", string(scope),
+		"ttl", ttl)
+	u.setSingleInstanceUnavailableWithTTL(singleInstanceKey(scope, instanceType, zone, capacityType), ttl)
+	if !wasUnavailable {
+		u.seqNum.Add(1)
+	}
+}
+
+// setSingleInstanceUnavailableWithTTL refreshes an exact cache key without allowing a
+// weaker signal to shorten an exclusion recorded by a stronger signal.
+// Caller must hold u.mu.
+func (u *UnavailableOfferings) setSingleInstanceUnavailableWithTTL(key string, ttl time.Duration) {
+	if _, expiration, found := u.singleOfferingCache.GetWithExpiration(key); found {
+		if expiration.IsZero() || (ttl != cache.NoExpiration && expiration.After(time.Now().Add(ttl))) {
+			return
+		}
+	}
+	u.singleOfferingCache.Set(key, struct{}{}, ttl)
+}
+
 // MarkUnavailableWithTTL allows us to mark an offering unavailable with a custom TTL.
 // In addition to marking the specific instance type unavailable, it also marks the VM family
 // unavailable at the SKU's vCPU count, so that larger sizes of the same family are also blocked.
@@ -321,7 +362,7 @@ func (u *UnavailableOfferings) markUnavailableWithTTL(ctx context.Context, scope
 	defer u.mu.Unlock()
 	instanceType := sku.GetName()
 	wasUnavailable := u.isUnavailable(scope, sku, zone, capacityType)
-	// even if the key is already in the cache, we still need to call Set to extend the cached entry's TTL
+	// Refresh the exact key without shortening a longer exclusion recorded by another signal.
 	log.FromContext(ctx).V(1).Info("removing offering from offerings",
 		"unavailable", unavailableReason,
 		logging.InstanceType, instanceType,
@@ -329,7 +370,7 @@ func (u *UnavailableOfferings) markUnavailableWithTTL(ctx context.Context, scope
 		"capacity-type", capacityType,
 		"capacity-reservation-group", string(scope),
 		"ttl", ttl)
-	u.singleOfferingCache.Set(singleInstanceKey(scope, instanceType, zone, capacityType), struct{}{}, ttl)
+	u.setSingleInstanceUnavailableWithTTL(singleInstanceKey(scope, instanceType, zone, capacityType), ttl)
 
 	// Widening to larger sizes of the same family is a guess that whatever blocked this
 	// size blocks bigger ones too. That holds for a shared regional pool, but not inside a

@@ -62,6 +62,13 @@ func assertOfferingAvailable(t *testing.T, u *UnavailableOfferings, sku *skewer.
 	}
 }
 
+func assertScopedOfferingAvailable(t *testing.T, view *CapacityReservationGroupUnavailableOfferings, sku *skewer.SKU, zone, capacityType, message string) {
+	t.Helper()
+	if view.IsUnavailable(sku, zone, capacityType) {
+		t.Errorf("%s: %s", sku.GetName(), message)
+	}
+}
+
 func TestUnavailableOfferings(t *testing.T) {
 	// create a new cache with a short TTL
 	singleInstanceCache := cache.New(testUnavailableOfferingsTTL, testUnavailableOfferingsTTL)
@@ -401,6 +408,84 @@ func TestUnavailableOfferings_MarkSKUZoneUnavailableWithTTLExpiration(t *testing
 			t.Error("expected SKU-zone expiry to restore both capacity types and reservation groups")
 		}
 	}
+}
+
+func TestUnavailableOfferings_MarkExactUnavailableDoesNotWiden(t *testing.T) {
+	const groupID = "/subscriptions/1234/resourceGroups/rg/providers/Microsoft.Compute/capacityReservationGroups/crg"
+	for _, scope := range []string{"", groupID} {
+		t.Run("scope="+scope, func(t *testing.T) {
+			verifyExactUnavailableScope(t, scope, groupID)
+		})
+	}
+}
+
+func verifyExactUnavailableScope(t *testing.T, scope, groupID string) {
+	t.Helper()
+	small := createTestSKU("Standard_NV8as_v4", "standardNVasv4Family", "NV8as_v4", 8)
+	large := createTestSKU("Standard_NV16as_v4", "standardNVasv4Family", "NV16as_v4", 16)
+	u := NewUnavailableOfferings()
+	view := u.ForCapacityReservationGroup(scope)
+	view.MarkExactUnavailableWithTTL(t.Context(), "test reason", small, "westus-1", karpv1.CapacityTypeOnDemand, time.Hour)
+
+	if !view.IsUnavailable(small, "westus-1", karpv1.CapacityTypeOnDemand) {
+		t.Error("expected the exact failed offering to be unavailable")
+	}
+	if got := u.SeqNum(); got != 1 {
+		t.Fatalf("expected the first exact mark to advance one generation, got %d", got)
+	}
+	key := singleInstanceKey(capacityReservationGroupScope(scope), small.GetName(), "westus-1", karpv1.CapacityTypeOnDemand)
+	_, expiration, found := u.singleOfferingCache.GetWithExpiration(key)
+	if !found {
+		t.Fatal("expected the exact cache entry to exist")
+	}
+	view.MarkExactUnavailableWithTTL(t.Context(), "test reason", small, "westus-1", karpv1.CapacityTypeOnDemand, 2*time.Hour)
+	_, refreshedExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
+	if got := u.SeqNum(); got != 1 {
+		t.Fatalf("expected a duplicate exact mark to refresh its TTL without advancing the generation, got %d", got)
+	}
+	if !refreshedExpiration.After(expiration) {
+		t.Fatal("expected a duplicate exact mark to refresh its TTL")
+	}
+
+	assertScopedOfferingAvailable(t, view, large, "westus-1", karpv1.CapacityTypeOnDemand, "larger same-family size should remain available")
+	assertScopedOfferingAvailable(t, view, small, "westus-2", karpv1.CapacityTypeOnDemand, "another zone should remain available")
+	assertScopedOfferingAvailable(t, view, small, "westus-1", karpv1.CapacityTypeSpot, "another capacity type should remain available")
+	assertScopedOfferingAvailable(t, u.ForCapacityReservationGroup(groupID+"-other"), small, "westus-1", karpv1.CapacityTypeOnDemand, "another reservation scope should remain available")
+	if scope != "" {
+		assertOfferingAvailable(t, u, small, "westus-1", karpv1.CapacityTypeOnDemand, "unreserved capacity should remain available")
+	}
+}
+
+func TestUnavailableOfferings_MarkExactUnavailablePreservesLongestTTL(t *testing.T) {
+	const groupID = "/subscriptions/1234/resourceGroups/rg/providers/Microsoft.Compute/capacityReservationGroups/crg"
+	sku := createTestSKU("Standard_NV8as_v4", "standardNVasv4Family", "NV8as_v4", 8)
+	key := singleInstanceKey(capacityReservationGroupScope(groupID), sku.GetName(), "westus-1", karpv1.CapacityTypeOnDemand)
+
+	t.Run("short exact mark does not replace a stronger exclusion", func(t *testing.T) {
+		u := NewUnavailableOfferings()
+		view := u.ForCapacityReservationGroup(groupID)
+		view.MarkUnavailableWithTTL(t.Context(), "strong reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, 23*time.Hour)
+		_, strongExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
+
+		view.MarkExactUnavailableWithTTL(t.Context(), "short reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, time.Hour)
+		_, observedExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
+		if !observedExpiration.Equal(strongExpiration) {
+			t.Fatalf("expected the stronger expiration %s to be preserved, got %s", strongExpiration, observedExpiration)
+		}
+	})
+
+	t.Run("strong exclusion extends a short exact mark", func(t *testing.T) {
+		u := NewUnavailableOfferings()
+		view := u.ForCapacityReservationGroup(groupID)
+		view.MarkExactUnavailableWithTTL(t.Context(), "short reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, time.Hour)
+		_, shortExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
+
+		view.MarkUnavailableWithTTL(t.Context(), "strong reason", sku, "westus-1", karpv1.CapacityTypeOnDemand, 23*time.Hour)
+		_, observedExpiration, _ := u.singleOfferingCache.GetWithExpiration(key)
+		if !observedExpiration.After(shortExpiration) {
+			t.Fatalf("expected the stronger exclusion to extend %s, got %s", shortExpiration, observedExpiration)
+		}
+	})
 }
 
 // Each member of a group is a separately reserved block, so a failure on one size must not
