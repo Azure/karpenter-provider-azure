@@ -77,15 +77,6 @@ var (
 	SKUNotAvailableOnDemandTTL = 23 * time.Hour
 )
 
-func errorNamesVMSize(errorCode, errorMessage, vmSize string) bool {
-	for _, parsedVMSize := range sdkerrors.ParseVMSizeUnavailableInHardwareClustersError(errorCode, errorMessage) {
-		if strings.EqualFold(parsedVMSize, vmSize) {
-			return true
-		}
-	}
-	return false
-}
-
 type errorHandle func(ctx context.Context, unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings, sku *skewer.SKU, instanceType *corecloudprovider.InstanceType, zone, capacityType, errorCode, errorMessage string) error
 
 // markOfferingsUnavailableForCapacityTypeAndPlacement marks every offering for
@@ -279,7 +270,7 @@ func handleVMSizeUnavailableInHardwareClustersError(
 	errorCode,
 	errorMessage string,
 ) error {
-	if !errorNamesVMSize(errorCode, errorMessage, sku.GetName()) {
+	if !sdkerrors.VMSizeUnavailableInHardwareClustersErrorNamesVMSize(errorCode, errorMessage, sku.GetName()) {
 		return nil
 	}
 	unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, zone, capacityType, AllocationFailureTTL)

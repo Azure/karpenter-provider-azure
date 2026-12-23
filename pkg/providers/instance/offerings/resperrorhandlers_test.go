@@ -18,7 +18,6 @@ package offerings
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -273,20 +272,6 @@ func setupTestCases() []responseErrorTestCase {
 			withResponseError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' uses an unsupported disk configuration. The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
-		newTestCase("Multiple unavailable sizes include the attempted VM size").
-			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand).
-			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
-			withResponseError("InvalidParameter", fmt.Sprintf("The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in. The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
-			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
-			expectReason(SKUNotAvailableReason).
-			expectUnavailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
-			expectAvailable(
-				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
-				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
-				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
-				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
-			).
-			build(),
 		newTestCase("Unrelated InvalidParameter is not handled").
 			withInstanceType(zone2OnDemand, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
@@ -505,35 +490,6 @@ func TestHandleWrappedVMSizeUnavailableInHardwareClusters(t *testing.T) {
 	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in. The sizes available are: .", testInstanceName)
 	err := provider.Handle(t.Context(), createDefaultTestSKU(), createCommonErrorInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
 		testZone2, karpv1.CapacityTypeOnDemand, "", fmt.Errorf("creating VM: %w", createResponseError("InvalidParameter", message)))
-
-	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
-	assertOfferingsState(t, provider.UnavailableOfferings, "", false,
-		[]offeringToCheck{defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)},
-		[]offeringToCheck{
-			offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
-			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
-			defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
-			defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
-		})
-}
-
-func TestHandleVMSizeUnavailableInHardwareClustersUsesStructuredResponseBody(t *testing.T) {
-	provider := newTestResponseErrorHandling()
-	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
-
-	var responseError azcore.ResponseError
-	g := NewWithT(t)
-	g.Expect(json.Unmarshal([]byte(`{
-		"errorCode": "InvalidParameter",
-		"statusCode": 400,
-		"errorMessage": "non-contractual rendered error"
-	}`), &responseError)).To(Succeed())
-	var rawResponseError *azcore.ResponseError
-	g.Expect(errors.As(createResponseError("InvalidParameter", message), &rawResponseError)).To(BeTrue())
-	responseError.RawResponse = rawResponseError.RawResponse
-
-	err := provider.Handle(t.Context(), createDefaultTestSKU(), createCommonErrorInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
-		testZone2, karpv1.CapacityTypeOnDemand, "", &responseError)
 
 	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
 	assertOfferingsState(t, provider.UnavailableOfferings, "", false,

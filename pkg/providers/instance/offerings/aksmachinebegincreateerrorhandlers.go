@@ -48,10 +48,6 @@ func ErrorToHandlableError(err error) *HandlableError {
 	if !errors.As(err, &respErr) {
 		return nil
 	}
-	if sdkerrors.VMSizeUnavailableInHardwareClustersOccurred(err) {
-		code, message := sdkerrors.ExtractResponseErrorDetails(err)
-		return &HandlableError{Code: code, Message: message}
-	}
 	return &HandlableError{
 		Code:    respErr.ErrorCode,
 		Message: respErr.Error(), // Note: this is not truly extracting the message, but rather dump the whole error in.
@@ -85,7 +81,7 @@ func NewAKSMachineBeginCreateErrorHandler(unavailableOfferings *cache.Unavailabl
 			},
 			{
 				match: func(he *HandlableError) bool {
-					return he != nil && len(sdkerrors.ParseVMSizeUnavailableInHardwareClustersError(he.Code, he.Message)) > 0
+					return he != nil && sdkerrors.IsVMSizeUnavailableInHardwareClustersError(he.Code, he.Message)
 				},
 				handle: handleVMSizeUnavailableInHardwareClustersError,
 			},

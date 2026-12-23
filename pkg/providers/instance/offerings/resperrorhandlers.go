@@ -28,9 +28,8 @@ import (
 )
 
 type responseErrorHandlerEntry struct {
-	match                 func(error) bool
-	handle                errorHandle
-	extractCodeAndMessage func(error) (string, string)
+	match  func(error) bool
+	handle errorHandle
 }
 
 type ResponseErrorHandler struct {
@@ -53,9 +52,8 @@ func NewResponseErrorHandler(unavailableOfferings *cache.UnavailableOfferings) *
 				handle: handleInvalidAvailabilityZoneError,
 			},
 			{
-				match:                 sdkerrors.VMSizeUnavailableInHardwareClustersOccurred,
-				handle:                handleVMSizeUnavailableInHardwareClustersError,
-				extractCodeAndMessage: sdkerrors.ExtractResponseErrorDetails,
+				match:  sdkerrors.VMSizeUnavailableInHardwareClustersOccurred,
+				handle: handleVMSizeUnavailableInHardwareClustersError,
 			},
 			{
 				match:  sdkerrors.LowPriorityQuotaHasBeenReached,
@@ -106,12 +104,7 @@ func (h *ResponseErrorHandler) extractErrorCodeAndMessage(err error) (string, st
 func (h *ResponseErrorHandler) Handle(ctx context.Context, sku *skewer.SKU, instanceType *corecloudprovider.InstanceType, zone, capacityType, capacityReservationGroupID string, responseError error) error {
 	for _, handler := range h.HandlerEntries {
 		if handler.match(responseError) {
-			var errorCode, errorMessage string
-			if handler.extractCodeAndMessage != nil {
-				errorCode, errorMessage = handler.extractCodeAndMessage(responseError)
-			} else {
-				errorCode, errorMessage = h.extractErrorCodeAndMessage(responseError)
-			}
+			errorCode, errorMessage := h.extractErrorCodeAndMessage(responseError)
 			return handler.handle(ctx, h.UnavailableOfferings.ForCapacityReservationGroup(capacityReservationGroupID), sku, instanceType, zone, capacityType, errorCode, errorMessage)
 		}
 	}
