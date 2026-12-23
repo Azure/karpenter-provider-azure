@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	sdkerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
 	"github.com/Azure/skewer"
@@ -257,6 +258,24 @@ func handleInvalidAvailabilityZoneError(
 	unavailableOfferings.MarkSKUZoneUnavailableWithTTL(ctx, InvalidAvailabilityZoneReason, instanceType.Name, zone, InvalidAvailabilityZoneTTL)
 	err := fmt.Errorf("availability zone %s is not supported for instance type %s (will try another available placement)", zone, instanceType.Name)
 	return corecloudprovider.NewCreateError(err, InvalidAvailabilityZoneReason, err.Error())
+}
+
+func handleVMSizeUnavailableInHardwareClustersError(
+	ctx context.Context,
+	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,
+	sku *skewer.SKU,
+	instanceType *corecloudprovider.InstanceType,
+	zone,
+	capacityType,
+	errorCode,
+	errorMessage string,
+) error {
+	if !sdkerrors.VMSizeUnavailableInHardwareClustersErrorNamesVMSize(errorCode, errorMessage, sku.GetName()) {
+		return nil
+	}
+	unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, zone, capacityType, AllocationFailureTTL)
+	err := fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", instanceType.Name)
+	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, err.Error())
 }
 
 // For zonal allocation failure, we will mark all instance types from this SKU family that have >= CPU count as the one that hit the error in this zone

@@ -52,6 +52,10 @@ func NewResponseErrorHandler(unavailableOfferings *cache.UnavailableOfferings) *
 				handle: handleInvalidAvailabilityZoneError,
 			},
 			{
+				match:  sdkerrors.VMSizeUnavailableInHardwareClustersOccurred,
+				handle: handleVMSizeUnavailableInHardwareClustersError,
+			},
+			{
 				match:  sdkerrors.LowPriorityQuotaHasBeenReached,
 				handle: handleLowPriorityQuotaError,
 			},

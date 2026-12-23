@@ -71,6 +71,11 @@ func (b *errorDetailTestCaseBuilder) withErrorDetail(errorCode, errorMessage str
 	return b
 }
 
+func (b *errorDetailTestCaseBuilder) withTarget(target string) *errorDetailTestCaseBuilder {
+	b.tc.cloudErr.Target = lo.ToPtr(target)
+	return b
+}
+
 func (b *errorDetailTestCaseBuilder) expectError(err error) *errorDetailTestCaseBuilder {
 	b.tc.expectedErr = err
 	return b
@@ -139,6 +144,35 @@ func setupErrorDetailTestCases() []errorDetailTestCase {
 			withInstanceType(zone2OnDemand, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
 			withErrorDetail("FailedToCreateOrUpdateVirtualMachine", "InvalidAvailabilityZone: the requested zone is not supported.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newErrorDetailTestCase("VM size unavailable in eligible hardware clusters").
+			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withErrorDetail("InvalidParameter", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in. The sizes available are: .", testInstanceName)).
+			withTarget("vmSize").
+			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)).
+			expectAvailable(
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+			).
+			build(),
+		newErrorDetailTestCase("Hardware-cluster message for another target is not classified").
+			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withErrorDetail("InvalidParameter", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			withTarget("osDisk.managedDisk.storageAccountType").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newErrorDetailTestCase("Unrelated InvalidParameter for vmSize is not classified").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withErrorDetail("InvalidParameter", "The selected VM size does not support the requested disk configuration.").
+			withTarget("vmSize").
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
 		newErrorDetailTestCase("Invalid availability zone for spot").

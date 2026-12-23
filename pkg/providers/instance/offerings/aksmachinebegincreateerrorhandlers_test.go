@@ -164,6 +164,32 @@ func setupAKSMachineBeginCreateErrorTestCases() []aksMachineBeginCreateErrorTest
 			withHandlableError("InvalidAvailabilityZone", "The requested zone is not supported.").
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
+		newAKSMachineBeginCreateErrorTestCase("VM size unavailable in eligible regional hardware clusters").
+			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand, regionalSpot).
+			withZoneAndCapacity(zones.Regional, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand)).
+			expectAvailable(
+				offeringInformation(zones.Regional, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+			).
+			build(),
+		newAKSMachineBeginCreateErrorTestCase("Hardware-cluster error naming another VM size is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", "The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newAKSMachineBeginCreateErrorTestCase("Unrelated InvalidParameter is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", "The selected VM size does not support the requested disk configuration.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
 		newAKSMachineBeginCreateErrorTestCase("VMSizeNotSupported").
 			withInstanceType(zone2OnDemand, zone3Spot, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
@@ -271,6 +297,31 @@ func TestHandleMachineAPISyncErrors(t *testing.T) {
 			assertOfferingsState(t, handler.unavailableOfferings, tc.capacityReservationGroupID, tc.he.Code == aksMachineAvailabilityZoneNotSupportedCode, tc.expectedUnavailableOfferingsInformation, tc.expectedAvailableOfferingsInformation)
 		})
 	}
+}
+
+func TestHandleMachineAPISyncHardwareClusterResponseError(t *testing.T) {
+	handler := newTestAKSMachineBeginCreateErrorHandler()
+	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
+
+	err := handler.Handle(
+		t.Context(),
+		createDefaultTestSKU(),
+		createInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
+		testZone2,
+		karpv1.CapacityTypeOnDemand,
+		"",
+		ErrorToHandlableError(createResponseError("InvalidParameter", message)),
+	)
+
+	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
+	assertOfferingsState(t, handler.unavailableOfferings, "", false,
+		[]offeringToCheck{defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)},
+		[]offeringToCheck{
+			offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+			defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+			defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+		})
 }
 
 // TestMachineAPISyncErrorMatcherFunctions tests the individual matcher functions directly.
