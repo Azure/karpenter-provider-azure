@@ -7,7 +7,7 @@ require (
 	github.com/Azure/aks-middleware v0.0.43
 	github.com/Azure/azure-kusto-go v0.16.1
 	github.com/Azure/azure-sdk-for-go v68.0.0+incompatible
-	github.com/Azure/azure-sdk-for-go-extensions v0.7.1-0.20261223204851-caa2ce0c6cf5
+	github.com/Azure/azure-sdk-for-go-extensions v0.7.1-0.20261223205505-883fe85d0cbe
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2 v2.2.0
