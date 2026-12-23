@@ -48,6 +48,10 @@ func ErrorToHandlableError(err error) *HandlableError {
 	if !errors.As(err, &respErr) {
 		return nil
 	}
+	if sdkerrors.VMSizeUnavailableInHardwareClustersOccurred(err) {
+		code, message := sdkerrors.ExtractResponseErrorDetails(err)
+		return &HandlableError{Code: code, Message: message}
+	}
 	return &HandlableError{
 		Code:    respErr.ErrorCode,
 		Message: respErr.Error(), // Note: this is not truly extracting the message, but rather dump the whole error in.

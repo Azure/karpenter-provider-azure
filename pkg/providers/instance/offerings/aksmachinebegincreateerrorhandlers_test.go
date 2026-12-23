@@ -299,6 +299,31 @@ func TestHandleMachineAPISyncErrors(t *testing.T) {
 	}
 }
 
+func TestHandleMachineAPISyncHardwareClusterResponseError(t *testing.T) {
+	handler := newTestAKSMachineBeginCreateErrorHandler()
+	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
+
+	err := handler.Handle(
+		t.Context(),
+		createDefaultTestSKU(),
+		createInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
+		testZone2,
+		karpv1.CapacityTypeOnDemand,
+		"",
+		ErrorToHandlableError(createResponseError("InvalidParameter", message)),
+	)
+
+	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
+	assertOfferingsState(t, handler.unavailableOfferings, "", false,
+		[]offeringToCheck{defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)},
+		[]offeringToCheck{
+			offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+			defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+			defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+		})
+}
+
 // TestMachineAPISyncErrorMatcherFunctions tests the individual matcher functions directly.
 func TestMachineAPISyncErrorMatcherFunctions(t *testing.T) {
 	tests := []struct {
