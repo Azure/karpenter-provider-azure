@@ -528,7 +528,9 @@ func TestHandleVMSizeUnavailableInHardwareClustersUsesStructuredResponseBody(t *
 		"statusCode": 400,
 		"errorMessage": "non-contractual rendered error"
 	}`), &responseError)).To(Succeed())
-	responseError.RawResponse = createResponseError("InvalidParameter", message).(*azcore.ResponseError).RawResponse
+	var rawResponseError *azcore.ResponseError
+	g.Expect(errors.As(createResponseError("InvalidParameter", message), &rawResponseError)).To(BeTrue())
+	responseError.RawResponse = rawResponseError.RawResponse
 
 	err := provider.Handle(t.Context(), createDefaultTestSKU(), createCommonErrorInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
 		testZone2, karpv1.CapacityTypeOnDemand, "", &responseError)
