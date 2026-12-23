@@ -180,6 +180,13 @@ func TestBaseKubeletFlagsHardEviction(t *testing.T) {
 	))
 }
 
+func TestBaseKubeletFlagsServingCertificateRotation(t *testing.T) {
+	g := NewWithT(t)
+	// Serving certificate rotation is on by default (cse_cmd.sh.gtpl); without this flag the
+	// kubelet falls back to a self-signed serving certificate the cluster CA can't verify.
+	g.Expect(getBaseKubeletFlags()).To(HaveKeyWithValue("--rotate-server-certificates", "true"))
+}
+
 func TestKubeletConfigMap(t *testing.T) {
 	kubeletConfiguration := KubeletConfiguration{
 		KubeletConfiguration: v1beta1.KubeletConfiguration{
