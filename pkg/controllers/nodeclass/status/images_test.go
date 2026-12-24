@@ -322,6 +322,25 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 						Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).NotTo(Equal("NodeImageVersionPinned"))
 					})
 
+					It("should accept a pin to the latest image version on a new nodeclass", func() {
+						// A new AKSNodeClass has no images and no observed versions yet.
+						nodeClass.Status.Images = nil
+						nodeClass.Status.ObservedVersions = nil
+						nodeClass.StatusConditions().SetUnknown(v1beta1.ConditionTypeImagesReady)
+						nodeClass.Spec.Versions = &v1beta1.Versions{
+							KubernetesVersion: lo.ToPtr(testK8sVersion),
+							NodeImageVersion:  lo.ToPtr(testCase.latestVersion),
+						}
+
+						_, err := imageReconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+
+						ExpectReadyWithImages(nodeClass, testCase.latestVersion, testCase.expectedImages)
+						Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("NodeImageVersionPinned"))
+						Expect(nodeClass.Status.ObservedVersions).ToNot(BeNil())
+						Expect(lo.FromPtr(nodeClass.Status.ObservedVersions.LatestImageVersion)).To(Equal(testCase.latestVersion))
+					})
+
 					It("should reject an image version that was not found in status", func() {
 						nodeClass.Spec.Versions = &v1beta1.Versions{
 							KubernetesVersion: lo.ToPtr(testK8sVersion),
