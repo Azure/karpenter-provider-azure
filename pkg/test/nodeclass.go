@@ -23,6 +23,8 @@ import (
 
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
+	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/types"
+	"github.com/Azure/skewer"
 	opstatus "github.com/awslabs/operatorpkg/status"
 	"github.com/blang/semver/v4"
 	"github.com/samber/lo"
@@ -31,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/scheduling"
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -196,6 +199,24 @@ func getExpectedTestSIGImages(
 		&family, fipsMode, trustedLaunch, kubernetesVersion, nil,
 	).DefaultImages(
 		true, fipsMode, trustedLaunch, kataEnabled)
+	if (family == "" || family == v1beta1.UbuntuImageFamily || family == v1beta1.Ubuntu2404ImageFamily) &&
+		lo.FromPtr(fipsMode) != v1beta1.FIPSModeFIPS && !trustedLaunch && !kataEnabled {
+		// Generic Ubuntu retains ordinary 22.04 images but adds CVM 20.04 before 1.34.
+		definition := imagefamily.Ubuntu2004Gen2CVMImageDefinition
+		if family == v1beta1.Ubuntu2404ImageFamily || imagefamily.UseUbuntu2404(kubernetesVersion) {
+			definition = imagefamily.Ubuntu2404Gen2CVMImageDefinition
+		}
+		images = append(images, types.DefaultImageOutput{
+			GalleryResourceGroup: imagefamily.AKSUbuntuResourceGroup,
+			GalleryName:          imagefamily.AKSUbuntuGalleryName,
+			ImageDefinition:      definition,
+			Requirements: scheduling.NewRequirements(
+				scheduling.NewRequirement(corev1.LabelArchStable, corev1.NodeSelectorOpIn, karpv1.ArchitectureAmd64),
+				scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, corev1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
+				scheduling.NewRequirement(v1beta1.LabelSKUConfidentialComputingType, corev1.NodeSelectorOpIn, skewer.ConfidentialComputingTypeSNP),
+			),
+		})
+	}
 	nodeImages := make([]imagefamily.NodeImage, 0, len(images))
 	for _, image := range images {
 		nodeImages = append(nodeImages, imagefamily.NodeImage{

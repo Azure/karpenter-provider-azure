@@ -40,6 +40,10 @@ const (
 	FIPSRequired                      = "FIPSRequired"
 	IncompatibleProvisionMode         = "IncompatibleProvisionMode"
 	SIGRequiredForAzureContainerLinux = "SIGRequiredForAzureContainerLinux"
+	// ConfidentialVMUnsupportedProvisionMode identifies a provision mode that cannot provision confidential VMs.
+	ConfidentialVMUnsupportedProvisionMode = "ConfidentialVMUnsupportedProvisionMode"
+	// SIGRequiredForConfidentialVM identifies missing shared image gallery access for confidential VM images.
+	SIGRequiredForConfidentialVM = "SIGRequiredForConfidentialVM"
 	// ImageFamilyKubernetesVersionIncompatible identifies a pinned Ubuntu family
 	// outside its supported Kubernetes version range.
 	ImageFamilyKubernetesVersionIncompatible = "ImageFamilyKubernetesVersionIncompatible"
@@ -134,6 +138,7 @@ func (r *StaticValidationReconciler) Reconcile(ctx context.Context, nodeClass *v
 		r.validateKubernetesVersion,
 		r.validateFIPS,
 		r.validateACLConfiguration,
+		r.validateConfidentialVMProvisionMode,
 		r.validateWindowsCompatibility,
 		r.validateKataProvisionMode,
 		r.validateManagedGPUProvisionMode,
@@ -200,6 +205,26 @@ func (r *StaticValidationReconciler) validateACLConfiguration(ctx context.Contex
 		return fail(
 			reason,
 			"AzureContainerLinux requires an AKS Machine API provision mode and shared image gallery access (UseSIG=true)",
+		), nil
+	}
+	return pass(), nil
+}
+
+func (r *StaticValidationReconciler) validateConfidentialVMProvisionMode(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) (validationResult, error) {
+	if !nodeClass.IsConfidentialVMEnabled() {
+		return pass(), nil
+	}
+	opts := options.FromContext(ctx)
+	if !opts.IsAKSMachineAPIMode() {
+		return fail(
+			ConfidentialVMUnsupportedProvisionMode,
+			fmt.Sprintf("security.confidentialVM requires an AKS Machine API provision mode; provision-mode %q is not supported", opts.ProvisionMode),
+		), nil
+	}
+	if !opts.UseSIG {
+		return fail(
+			SIGRequiredForConfidentialVM,
+			"security.confidentialVM requires shared image gallery access (UseSIG=true)",
 		), nil
 	}
 	return pass(), nil

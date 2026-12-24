@@ -23,9 +23,11 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
+	"github.com/Azure/karpenter-provider-azure/pkg/consts"
 	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
 	"github.com/Azure/karpenter-provider-azure/pkg/test"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
+	opstatus "github.com/awslabs/operatorpkg/status"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +45,69 @@ func TestValidateNodeClassRejectsNonFIPSBeforeStatusReconciliation(t *testing.T)
 	err := (&CloudProvider{}).validateNodeClass(ctx, nodeClass)
 
 	g.Expect(err).To(MatchError(ContainSubstring("spec.fipsMode must be set to FIPS")))
+}
+
+func TestValidateNodeClassForReuse(t *testing.T) {
+	testCases := []struct {
+		name              string
+		condition         *opstatus.Condition
+		missingValidation bool
+		fips              bool
+		terminating       *metav1.Time
+		optedOut          bool
+	}{
+		{name: ""},
+		{name: "false", condition: &opstatus.Condition{Type: v1beta1.ConditionTypeValidationSucceeded, Status: metav1.ConditionFalse, ObservedGeneration: 2}},
+		{name: "unknown", condition: &opstatus.Condition{Type: v1beta1.ConditionTypeValidationSucceeded, Status: metav1.ConditionUnknown, ObservedGeneration: 2}},
+		{name: "stale", condition: &opstatus.Condition{Type: v1beta1.ConditionTypeValidationSucceeded, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		{name: "missing", missingValidation: true},
+		{name: "stale images", condition: &opstatus.Condition{Type: v1beta1.ConditionTypeImagesReady, Status: metav1.ConditionFalse, Reason: "ConfidentialVMImageNotFound", ObservedGeneration: 1}},
+		{name: "other image reason", condition: &opstatus.Condition{Type: v1beta1.ConditionTypeImagesReady, Status: metav1.ConditionFalse, Reason: "ImagesNotFound", ObservedGeneration: 2}},
+		{name: "FIPS", fips: true},
+		{name: "terminating", terminating: lo.ToPtr(metav1.Now())},
+		{name: "opted out", optedOut: true},
+	}
+	for _, mode := range []string{consts.ProvisionModeAKSMachineAPI, consts.ProvisionModeAKSMachineAPIHeaderBatch} {
+		for _, tc := range testCases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				g := NewWithT(t)
+				opts := test.Options(test.OptionsFields{ProvisionMode: lo.ToPtr(mode), EnableFIPS: lo.ToPtr(tc.fips)})
+				ctx := options.ToContext(context.Background(), opts)
+				nodeClass := &v1beta1.AKSNodeClass{
+					ObjectMeta: metav1.ObjectMeta{Generation: 2},
+					Spec:       v1beta1.AKSNodeClassSpec{Security: &v1beta1.Security{ConfidentialVM: lo.ToPtr(!tc.optedOut)}},
+					Status:     v1beta1.AKSNodeClassStatus{KubernetesVersion: lo.ToPtr("1.36.2")},
+				}
+				for _, condition := range nodeClass.StatusConditions().List() {
+					nodeClass.StatusConditions().SetTrue(condition.Type)
+				}
+				nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeImagesReady, "ConfidentialVMImageNotFound", "no SNP images")
+				nodeClass.DeletionTimestamp = tc.terminating
+				// Change dependents directly so the stored aggregate remains stale.
+				nodeClass.Status.Conditions = lo.Filter(nodeClass.Status.Conditions, func(condition opstatus.Condition, _ int) bool {
+					return !tc.missingValidation || condition.Type != v1beta1.ConditionTypeValidationSucceeded
+				})
+				if tc.condition != nil {
+					for i := range nodeClass.Status.Conditions {
+						if nodeClass.Status.Conditions[i].Type == tc.condition.Type {
+							nodeClass.Status.Conditions[i] = *tc.condition
+						}
+					}
+				}
+				provider := &CloudProvider{}
+				readinessErr := provider.validateNodeClass(ctx, nodeClass)
+				g.Expect(readinessErr).To(HaveOccurred())
+				before := nodeClass.DeepCopy()
+				err := provider.validateNodeClassForReuse(ctx, nodeClass, readinessErr)
+				if tc.name == "" {
+					g.Expect(err).ToNot(HaveOccurred(), "empty image inventory does not prevent reuse")
+				} else {
+					g.Expect(err).To(HaveOccurred())
+				}
+				g.Expect(nodeClass).To(Equal(before), "reuse validation must not change persisted conditions")
+			})
+		}
+	}
 }
 
 func TestGenerateNodeClaimName(t *testing.T) {

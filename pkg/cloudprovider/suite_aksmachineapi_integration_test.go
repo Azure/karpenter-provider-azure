@@ -38,6 +38,7 @@ import (
 	coretest "sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 
+	"github.com/Azure/azure-sdk-for-go/profiles/latest/compute/mgmt/compute"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
@@ -46,7 +47,9 @@ import (
 	"github.com/Azure/karpenter-provider-azure/pkg/controllers/nodeclass/status"
 	"github.com/Azure/karpenter-provider-azure/pkg/fake"
 	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
+	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/instance"
+	"github.com/Azure/karpenter-provider-azure/pkg/providers/launchtemplate"
 	"github.com/Azure/karpenter-provider-azure/pkg/test"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
@@ -734,6 +737,171 @@ func runSharedAKSMachineAPITests() {
 		Expect(nodeClaim.StatusConditions().Get(karpv1.ConditionTypeInitialized).IsFalse()).To(BeTrue())
 	})
 }
+
+var _ = Describe("CloudProvider confidential image readiness reuse", func() {
+	for _, mode := range []string{consts.ProvisionModeAKSMachineAPI, consts.ProvisionModeAKSMachineAPIHeaderBatch} {
+		Context(mode, func() {
+			BeforeEach(func() {
+				testOptions = test.Options(test.OptionsFields{ProvisionMode: lo.ToPtr(mode), UseSIG: lo.ToPtr(true)})
+				ctx = options.ToContext(coreoptions.ToContext(ctx, coretest.Options()), testOptions)
+				azureEnv = test.NewEnvironment(ctx, env)
+				cloudProvider = New(azureEnv.InstanceTypesProvider, azureEnv.VMInstanceProvider, azureEnv.AKSMachineProvider, recorder, env.Client, azureEnv.ImageProvider, azureEnv.InstanceTypeStore, coreoptions.FromContext(ctx).LegacyNodeRepair)
+				azureEnv.SKUsAPI.AdditionalSKUs = []compute.ResourceSku{{
+					Name: lo.ToPtr("Standard_ReadinessSNP"), Size: lo.ToPtr("DC4as_v5"),
+					Family: lo.ToPtr("standardReadinessTestFamily"), ResourceType: lo.ToPtr("virtualMachines"),
+					Locations: &[]string{fake.Region},
+					Capabilities: &[]compute.ResourceSkuCapabilities{
+						{Name: lo.ToPtr("vCPUs"), Value: lo.ToPtr("4")},
+						{Name: lo.ToPtr("MemoryGB"), Value: lo.ToPtr("16")},
+						{Name: lo.ToPtr("CpuArchitectureType"), Value: lo.ToPtr("x64")},
+						{Name: lo.ToPtr("HyperVGenerations"), Value: lo.ToPtr("V2")},
+						{Name: lo.ToPtr("TrustedLaunchDisabled"), Value: lo.ToPtr("False")},
+						{Name: lo.ToPtr("ConfidentialComputingType"), Value: lo.ToPtr("SNP")},
+					},
+				}}
+				Expect(azureEnv.InstanceTypesProvider.UpdateInstanceTypes(ctx)).To(Succeed())
+				nodeClass.Spec.ImageFamily = lo.ToPtr(v1beta1.AzureContainerLinuxImageFamily)
+				nodeClass.Spec.Security = &v1beta1.Security{
+					ConfidentialVM: lo.ToPtr(true),
+					TrustedLaunch:  &v1beta1.TrustedLaunch{VTPM: lo.ToPtr(true), SecureBoot: lo.ToPtr(true)},
+				}
+				versions, err := azureEnv.NodeImageVersionsAPI.List(ctx, fake.Region)
+				Expect(err).ToNot(HaveOccurred())
+				azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = append(versions, &armcontainerservice.NodeImageVersion{
+					OS: lo.ToPtr("AKSAzureLinux"), SKU: lo.ToPtr(imagefamily.AzureContainerLinuxGen2CVMImageDefinition), Version: lo.ToPtr("202608.26.0"),
+				})
+				nodeClaim.Spec.Requirements = []karpv1.NodeSelectorRequirementWithMinValues{{Key: v1.LabelInstanceTypeStable, Operator: v1.NodeSelectorOpIn, Values: []string{"Standard_ReadinessSNP"}}}
+				ExpectApplied(ctx, env.Client, nodeClass, nodePool, nodeClaim)
+				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+				test.ApplyDefaultStatus(nodeClass, env, true)
+				_, err = status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, "").Reconcile(ctx, nodeClass)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(env.Client.Status().Update(ctx, nodeClass)).To(Succeed())
+			})
+			AfterEach(func() {
+				cloudProvider.WaitForInstancePromises()
+				azureEnv.Reset(ctx)
+			})
+
+			DescribeTable("should only reuse an owned machine when confidential images are missing", func(blocker string, emptyInventory ...bool) {
+				created, err := CreateAndWaitForPromises(ctx, cloudProvider, azureEnv, nodeClaim)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(created.Status.ImageID).To(ContainSubstring("aclgen2CVM"))
+				machineName, ok := instance.GetAKSMachineNameFromNodeClaim(created)
+				Expect(ok).To(BeTrue())
+				machineID := fake.MkMachineID(testOptions.NodeResourceGroup, testOptions.ClusterName, testOptions.AKSMachinesPoolName, machineName)
+
+				nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+				azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = lo.Filter(azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions, func(image *armcontainerservice.NodeImageVersion, _ int) bool {
+					return lo.FromPtr(image.SKU) != imagefamily.AzureContainerLinuxGen2CVMImageDefinition
+				})
+				if len(emptyInventory) > 0 {
+					azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = []*armcontainerservice.NodeImageVersion{}
+				}
+				azureEnv.NodeImagesCache.Flush()
+				_, err = status.NewNodeImageReconciler(azureEnv.ImageProvider, env.KubernetesInterface, "").Reconcile(ctx, nodeClass)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason).To(Equal("ConfidentialVMImageNotFound"))
+				Expect(nodeClass.Status.Images).To(HaveLen(lo.Ternary(len(emptyInventory) > 0, 0, 2)))
+				Expect(env.Client.Status().Update(ctx, nodeClass)).To(Succeed())
+
+				switch blocker {
+				case "missing machine":
+					azureEnv.AKSDataStorage.AKSMachines.Delete(machineID)
+				case "GET failure":
+					azureEnv.AKSMachinesAPI.AKSMachineGetBehavior.Error.Set(fake.AKSMachineAPIErrorAny)
+				case "incompatible instance type":
+					nodeClaim.Spec.Requirements[0].Values = []string{"Standard_D2_v5"}
+				case "ordinary machine", "FIPS mismatch", "ordinary image", "wrong OS SKU":
+					machine, found := azureEnv.AKSDataStorage.AKSMachines.Load(machineID)
+					Expect(found).To(BeTrue())
+					switch blocker {
+					case "ordinary machine":
+						machine.Properties.Hardware.VMSize = lo.ToPtr("Standard_D2_v5")
+						nodeClaim.Spec.Requirements[0].Values = []string{"Standard_ReadinessSNP", "Standard_D2_v5"}
+						machine.Properties.NodeImageVersion = lo.ToPtr("AKSAzureLinux-aclgen2TL-202410.09.0")
+					case "FIPS mismatch":
+						machine.Properties.OperatingSystem.EnableFIPS = lo.ToPtr(true)
+					case "ordinary image":
+						machine.Properties.NodeImageVersion = lo.ToPtr("AKSAzureLinux-aclgen2TL-202410.09.0")
+					case "wrong OS SKU":
+						machine.Properties.OperatingSystem.OSSKU = lo.ToPtr(armcontainerservice.OSSKUUbuntu2404)
+					}
+					azureEnv.AKSDataStorage.AKSMachines.Store(machineID, machine)
+				case "ownership":
+					machine, found := azureEnv.AKSDataStorage.AKSMachines.Load(machineID)
+					Expect(found).To(BeTrue())
+					machine.Properties.Tags[launchtemplate.KarpenterAKSMachineNodeClaimTagKey] = lo.ToPtr("another-claim")
+					azureEnv.AKSDataStorage.AKSMachines.Store(machineID, machine)
+				case "validation", "unknown validation":
+					if blocker == "validation" {
+						nodeClass.StatusConditions().SetFalse(v1beta1.ConditionTypeValidationSucceeded, "Invalid", "unrelated validation failure")
+					} else {
+						nodeClass.StatusConditions().SetUnknown(v1beta1.ConditionTypeValidationSucceeded)
+					}
+					Expect(env.Client.Status().Update(ctx, nodeClass)).To(Succeed())
+				case "cluster FIPS":
+					testOptions.EnableFIPS = true
+				case "terminating":
+					nodeClass.Finalizers = append(nodeClass.Finalizers, "test.example/hold")
+					Expect(env.Client.Update(ctx, nodeClass)).To(Succeed())
+					Expect(env.Client.Delete(ctx, nodeClass)).To(Succeed())
+					DeferCleanup(func() {
+						nodeClass = ExpectExists(ctx, env.Client, nodeClass)
+						nodeClass.Finalizers = nil
+						Expect(env.Client.Update(ctx, nodeClass)).To(Succeed())
+					})
+				}
+				azureEnv.AKSMachineCache.InvalidateAll()
+				azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Reset()
+				azureEnv.AKSAgentPoolsAPI.AgentPoolDeleteMachinesBehavior.CalledWithInput.Reset()
+				reused, err := cloudProvider.Create(ctx, nodeClaim)
+				if blocker != "" {
+					Expect(err).To(HaveOccurred())
+					Expect(reused).To(BeNil())
+					if blocker == "missing machine" {
+						Expect(corecloudprovider.IsNodeClassNotReadyError(err)).To(BeTrue())
+					}
+				} else {
+					Expect(err).ToNot(HaveOccurred())
+					Expect(reused.Status.ProviderID).To(Equal(created.Status.ProviderID))
+					Expect(reused.Status.ImageID).To(Equal(created.Status.ImageID))
+					inventory, err := cloudProvider.GetInstanceTypes(ctx, nodePool)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(lo.ContainsBy(inventory, func(it *corecloudprovider.InstanceType) bool { return it.Name == "Standard_ReadinessSNP" })).To(BeTrue())
+					listed, err := cloudProvider.List(ctx)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(listed).To(HaveLen(1))
+					got, err := cloudProvider.Get(ctx, created.Status.ProviderID)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(got.Status.ProviderID).To(Equal(created.Status.ProviderID))
+				}
+				Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(BeZero())
+				Expect(azureEnv.AKSAgentPoolsAPI.AgentPoolDeleteMachinesBehavior.CalledWithInput.Len()).To(BeZero())
+				if blocker != "missing machine" {
+					_, exists := azureEnv.AKSDataStorage.AKSMachines.Load(machineID)
+					Expect(exists).To(BeTrue())
+				}
+			},
+				Entry("existing SNP machine", ""),
+				Entry("no existing machine", "missing machine"),
+				Entry("existing SNP machine with empty image inventory", "", true),
+				Entry("no existing machine with empty image inventory", "missing machine", true),
+				Entry("Azure GET failure", "GET failure"),
+				Entry("incompatible instance type", "incompatible instance type"),
+				Entry("ordinary owned machine admitted by a mixed claim", "ordinary machine"),
+				Entry("SNP hardware with ordinary image", "ordinary image"),
+				Entry("different FIPS setting", "FIPS mismatch"),
+				Entry("different OS SKU", "wrong OS SKU"),
+				Entry("different owner", "ownership"),
+				Entry("unrelated false condition", "validation"),
+				Entry("unrelated unknown condition", "unknown validation"),
+				Entry("cluster-level FIPS policy", "cluster FIPS"),
+				Entry("terminating nodeclass", "terminating"),
+			)
+		})
+	}
+})
 
 var _ = Describe("CloudProvider", func() {
 	Context("ProvisionMode = AKSMachineAPIHeaderBatch, ManageExistingAKSMachines = false", func() {

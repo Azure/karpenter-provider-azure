@@ -150,6 +150,8 @@ type AKSMachineProvider interface {
 	// BeginCreate starts the creation of an AKS machine instance.
 	// Returns a promise that must be waited on to complete the creation.
 	BeginCreate(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*corecloudprovider.InstanceType) (*AKSMachinePromise, error)
+	// TryReuse returns nil when no machine exists. It never creates or deletes a machine.
+	TryReuse(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*corecloudprovider.InstanceType) (*AKSMachinePromise, error)
 	// Update updates the AKS machine instance with the specified name. Uses ETag for optimistic concurrency control.
 	// Return NodeClaimNotFoundError if not found.
 	Update(ctx context.Context, aksMachineName string, aksMachine armcontainerservice.Machine, etag *string) error
@@ -274,6 +276,54 @@ func (p *DefaultAKSMachineProvider) BeginCreate(
 	)
 
 	return aksMachinePromise, nil
+}
+
+func (p *DefaultAKSMachineProvider) TryReuse(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, nodeClaim *karpv1.NodeClaim, instanceTypes []*corecloudprovider.InstanceType) (*AKSMachinePromise, error) {
+	aksMachineName, err := GetLinuxAKSMachineName(nodeClaim.Name)
+	if v1beta1.IsWindowsImageFamily(lo.FromPtr(nodeClass.Spec.ImageFamily)) {
+		aksMachineName, err = GetWindowsAKSMachineName(nodeClaim.Name, options.FromContext(ctx).AKSMachinesPoolName)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate AKS machine name from NodeClaim name %q: %w", nodeClaim.Name, err)
+	}
+	existing, err := p.Get(ctx, aksMachineName, WithCache())
+	if corecloudprovider.IsNodeClaimNotFoundError(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	promise, err := p.reuseExistingMachine(ctx, aksMachineName, nodeClass, nodeClaim, instanceTypes, existing)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateConfidentialMachineForReuse(nodeClass, promise); err != nil {
+		return nil, fmt.Errorf("cannot reuse AKS machine %s: %w", aksMachineName, err)
+	}
+	return promise, nil
+}
+
+func validateConfidentialMachineForReuse(nodeClass *v1beta1.AKSNodeClass, promise *AKSMachinePromise) error {
+	confidential := promise.InstanceType.Requirements.Get(v1beta1.LabelSKUConfidentialComputingType)
+	if !nodeClass.IsConfidentialVMEnabled() || confidential.Len() != 1 || !confidential.Has("SNP") {
+		return fmt.Errorf("confidential image readiness bypass requires an SNP instance type")
+	}
+	kubernetesVersion, err := nodeClass.GetKubernetesVersion()
+	if err != nil {
+		return err
+	}
+	osSKU, fips, err := configureMachineOSSKUAndFIPs(nodeClass, kubernetesVersion, promise.InstanceType)
+	if err != nil {
+		return err
+	}
+	os := promise.AKSMachineTemplate.Properties.OperatingSystem
+	if os == nil || lo.FromPtr(os.OSSKU) != lo.FromPtr(osSKU) || lo.FromPtr(os.EnableFIPS) != lo.FromPtr(fips) {
+		return fmt.Errorf("existing machine OS SKU or FIPS setting does not match the NodeClass")
+	}
+	if !imagefamily.IsCompatibleConfidentialMachineImage(nodeClass, promise.InstanceType, kubernetesVersion, promise.AKSMachineNodeImageVersion) {
+		return fmt.Errorf("existing machine image is not a compatible confidential VM image")
+	}
+	return nil
 }
 
 func (p *DefaultAKSMachineProvider) Update(ctx context.Context, aksMachineName string, aksMachine armcontainerservice.Machine, etag *string) error {
@@ -718,6 +768,9 @@ func (p *DefaultAKSMachineProvider) reuseExistingMachine(ctx context.Context, ak
 	existingAKSMachineCreationTimestamp := lo.FromPtr(existingAKSMachine.Properties.Status.CreationTimestamp)
 
 	instanceType := offerings.GetInstanceTypeFromVMSize(existingAKSMachineVMSize, instanceTypes)
+	if instanceType == nil {
+		return nil, fmt.Errorf("found existing AKS machine %s, but its VM size %q is incompatible with the NodeClaim", aksMachineName, existingAKSMachineVMSize)
+	}
 	capacityType := getCapacityTypeFromAKSScaleSetPriority(existingAKSMachinePriority)
 	zone, err := zones.MakeAKSLabelZoneFromARMZones(p.aksMachinesPoolLocation, existingAKSMachine.Zones)
 	if err != nil {
