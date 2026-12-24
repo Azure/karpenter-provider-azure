@@ -169,14 +169,18 @@ func NewEnvironment(t *testing.T) *Environment {
 			Cloud: azureEnv.CloudConfig,
 		},
 	}
+	containerServiceOptions, err := containerServiceClientOptions(azureEnv.CloudConfig)
+	if err != nil {
+		t.Fatalf("build ContainerService client options: %v", err)
+	}
 	rbacPropagationRetryOptions := azureEnv.ClientOptionsForRBACPropagation()
 	azureEnv.vmClient = lo.Must(armcompute.NewVirtualMachinesClient(azureEnv.SubscriptionID, cred, clientOptions))
 	azureEnv.vnetClient = lo.Must(armnetwork.NewVirtualNetworksClient(azureEnv.SubscriptionID, cred, clientOptions))
 	azureEnv.subnetClient = lo.Must(armnetwork.NewSubnetsClient(azureEnv.SubscriptionID, cred, clientOptions))
 	azureEnv.interfacesClient = lo.Must(armnetwork.NewInterfacesClient(azureEnv.SubscriptionID, cred, clientOptions))
-	azureEnv.managedClusterClient = lo.Must(containerservice.NewManagedClustersClient(azureEnv.SubscriptionID, cred, clientOptions))
-	azureEnv.agentPoolClient = lo.Must(containerservice.NewAgentPoolsClient(azureEnv.SubscriptionID, cred, clientOptions))
-	azureEnv.machinesClient = lo.Must(containerservice.NewMachinesClient(azureEnv.SubscriptionID, cred, clientOptions))
+	azureEnv.managedClusterClient = lo.Must(containerservice.NewManagedClustersClient(azureEnv.SubscriptionID, cred, containerServiceOptions))
+	azureEnv.agentPoolClient = lo.Must(containerservice.NewAgentPoolsClient(azureEnv.SubscriptionID, cred, containerServiceOptions))
+	azureEnv.machinesClient = lo.Must(containerservice.NewMachinesClient(azureEnv.SubscriptionID, cred, containerServiceOptions))
 	azureEnv.KeyVaultClient = lo.Must(armkeyvault.NewVaultsClient(azureEnv.SubscriptionID, cred, rbacPropagationRetryOptions))
 	azureEnv.DiskEncryptionSetClient = lo.Must(armcompute.NewDiskEncryptionSetsClient(azureEnv.SubscriptionID, cred, rbacPropagationRetryOptions))
 	// Reuses the RBAC-propagation retry options: tests grant a role on the group and then
@@ -209,6 +213,10 @@ func NewEnvironment(t *testing.T) *Environment {
 
 func (env *Environment) GetDefaultCredential() azcore.TokenCredential {
 	return env.defaultCredential
+}
+
+func (env *Environment) ListKubernetesVersions(ctx context.Context) (containerservice.ManagedClustersClientListKubernetesVersionsResponse, error) {
+	return env.managedClusterClient.ListKubernetesVersions(ctx, env.Region, nil)
 }
 
 // SupportsZones returns true if the region supports availability zones

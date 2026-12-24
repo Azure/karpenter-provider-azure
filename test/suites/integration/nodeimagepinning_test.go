@@ -23,7 +23,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
 	imagefamilytypes "github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/types"
 	"github.com/blang/semver/v4"
@@ -172,11 +171,10 @@ var _ = Describe("Node image pinning", func() {
 func previousSupportedKubernetesVersion() string {
 	serverVersion := lo.Must(env.KubeClient.Discovery().ServerVersion())
 	controlPlaneVersion := lo.Must(semver.ParseTolerant(serverVersion.GitVersion))
-	clientOptions := &arm.ClientOptions{
-		ClientOptions: policy.ClientOptions{Cloud: env.CloudConfig},
+	if configured, ok, err := env.PreviousSupportedKubernetesVersionOverride(controlPlaneVersion); ok {
+		return lo.Must(configured, err)
 	}
-	managedClustersClient := lo.Must(armcontainerservice.NewManagedClustersClient(env.SubscriptionID, env.GetDefaultCredential(), clientOptions))
-	response := lo.Must(managedClustersClient.ListKubernetesVersions(env.Context, env.Region, nil))
+	response := lo.Must(env.ListKubernetesVersions(env.Context))
 
 	var previousVersion semver.Version
 	found := false
