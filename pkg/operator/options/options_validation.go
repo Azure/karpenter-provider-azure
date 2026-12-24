@@ -44,6 +44,7 @@ func (o *Options) Validate() error {
 		o.validateVnetSubnetID(),
 		o.validateProvisionMode(),
 		o.validateUseSIG(),
+		o.ValidateTestOnlyACLImage(),
 		o.validateAdminUsername(),
 		o.validateAdditionalTags(),
 		o.validateDiskEncryptionSetID(),
@@ -51,6 +52,51 @@ func (o *Options) Validate() error {
 		o.validateComputeRecommendationMode(),
 		validate.Struct(o),
 	)
+}
+
+// TestOnlyACLImageResourceID parses an immutable SIG version without exposing its ID in errors.
+func (o *Options) TestOnlyACLImageResourceID() (*arm.ResourceID, error) {
+	id, err := arm.ParseResourceID(o.TestOnlyACLImageID)
+	if err != nil || id == nil || !strings.EqualFold(id.ResourceType.String(), "Microsoft.Compute/galleries/images/versions") ||
+		id.Parent == nil || id.Parent.Parent == nil || uuid.Validate(id.SubscriptionID) != nil ||
+		!regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(id.Name) {
+		return nil, fmt.Errorf("test-only-acl-image-id must be a full SIG image version resource ID with an explicit numeric version")
+	}
+	// Restrict header values and reject queries, fragments, escapes, or extra path components.
+	expected := fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Compute/galleries/%s/images/%s/versions/%s",
+		id.SubscriptionID, id.ResourceGroupName, id.Parent.Parent.Name, id.Parent.Name, id.Name)
+	if !strings.EqualFold(expected, o.TestOnlyACLImageID) {
+		return nil, fmt.Errorf("test-only-acl-image-id must be a full SIG image version resource ID")
+	}
+	for _, value := range []string{id.ResourceGroupName, id.Parent.Parent.Name, id.Parent.Name} {
+		if !regexp.MustCompile(`^[A-Za-z0-9_.-]+$`).MatchString(value) {
+			return nil, fmt.Errorf("test-only-acl-image-id contains an unsupported resource name")
+		}
+	}
+	return id, nil
+}
+
+// ValidateTestOnlyACLImage validates the CI-only override independently of cluster configuration.
+func (o *Options) ValidateTestOnlyACLImage() error {
+	if o.TestOnlyACLImageID == "" {
+		if o.TestOnlyACLImageArchitecture != "" || o.TestOnlyACLImageFIPSMode != "" {
+			return fmt.Errorf("ACL candidate image metadata requires test-only-acl-image-id")
+		}
+		return nil
+	}
+	if !o.IsAKSMachineAPIMode() || !o.UseSIG {
+		return fmt.Errorf("test-only-acl-image-id requires an AKS Machine API provision mode and use-sig")
+	}
+	if _, err := o.TestOnlyACLImageResourceID(); err != nil {
+		return err
+	}
+	if o.TestOnlyACLImageArchitecture != "amd64" && o.TestOnlyACLImageArchitecture != "arm64" {
+		return fmt.Errorf("test-only-acl-image-architecture must be amd64 or arm64")
+	}
+	if o.TestOnlyACLImageFIPSMode != "Disabled" && o.TestOnlyACLImageFIPSMode != "FIPS" {
+		return fmt.Errorf("test-only-acl-image-fips-mode must be Disabled or FIPS")
+	}
+	return nil
 }
 
 func (o *Options) validateClusterDNSIP() error {

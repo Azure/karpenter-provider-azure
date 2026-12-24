@@ -101,11 +101,21 @@ func NewProvider(versionsClient types.CommunityGalleryImageVersionsAPI, location
 
 // Returns the list of available NodeImages for the given AKSNodeClass sorted in priority ordering
 func (p *provider) List(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) ([]NodeImage, error) {
+	if candidate, err := ACLCandidateImage(ctx, nodeClass); err != nil {
+		return nil, err
+	} else if candidate != nil {
+		return []NodeImage{*candidate}, nil
+	}
 	return p.listNodeImages(ctx, nodeClass, true)
 }
 
 // GetLatestVersion returns the latest image version available for the NodeClass.
 func (p *provider) GetLatestVersion(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) (string, error) {
+	if candidate, err := ACLCandidateImage(ctx, nodeClass); err != nil {
+		return "", err
+	} else if candidate != nil {
+		return candidate.Version, nil
+	}
 	latestImage, err := p.getLatestImageState(ctx, nodeClass)
 	if err != nil {
 		return "", err

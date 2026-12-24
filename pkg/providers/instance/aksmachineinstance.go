@@ -19,6 +19,7 @@ package instance
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ import (
 	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/allocationstrategy"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/azclient"
+	"github.com/Azure/karpenter-provider-azure/pkg/providers/azclient/aksmachinesheaderbatch"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/azclient/azapi"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/instance/machinecache"
@@ -511,6 +513,27 @@ func (p *DefaultAKSMachineProvider) beginCreateMachine(
 	}
 
 	// Branch between batch and non-batch creation paths.
+	if candidate, err := imagefamily.ACLCandidateImage(ctx, nodeClass); err != nil {
+		return nil, err
+	} else if candidate != nil {
+		subscription, resourceGroup, gallery, definition, version, err := parseVMImageID(candidate.ID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ACL candidate image")
+		}
+		headers := make(http.Header)
+		for key, value := range map[string]string{
+			"AKSHTTPCustomFeatures": "Microsoft.ContainerService/UseCustomizedOSImage",
+			"OSImageSubscriptionID": subscription,
+			"OSImageResourceGroup":  resourceGroup,
+			"OSImageGallery":        gallery,
+			"OSImageName":           definition,
+			"OSImageVersion":        version,
+		} {
+			headers.Set(key, value)
+		}
+		ctx = aksmachinesheaderbatch.WithCustomImageHeaders(ctx, headers)
+	}
+
 	if p.batchCreationEnabled {
 		return p.beginCreateMachineBatch(ctx, aksMachineTemplate, aksMachineName, instanceType, capacityType, zone, nodeClass.GetCapacityReservationGroupID())
 	}

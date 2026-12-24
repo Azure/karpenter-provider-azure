@@ -125,6 +125,10 @@ type Options struct {
 	DiskEncryptionSetID        string            `json:"diskEncryptionSetId,omitempty"`
 	EnableFIPS                 bool              `json:"enableFIPS,omitempty"`
 
+	TestOnlyACLImageID           string `json:"-"`
+	TestOnlyACLImageArchitecture string `json:"-"`
+	TestOnlyACLImageFIPSMode     string `json:"-"`
+
 	// If set to true, existing AKS machines created with an AKS Machine API provision mode will be managed even with other provision modes. This option does not have any effect if PROVISION_MODE is already an AKS Machine API mode, as it will behave as if this option is set to true.
 	ManageExistingAKSMachines bool `json:"manageExistingAKSMachines,omitempty"`
 
@@ -160,6 +164,9 @@ func (o *Options) AddFlags(fs *coreoptions.FlagSet) {
 	fs.StringVar(&o.NodeResourceGroup, "node-resource-group", env.WithDefaultString("AZURE_NODE_RESOURCE_GROUP", ""), "[REQUIRED] the resource group created and managed by AKS where the nodes live")
 	fs.StringVar(&o.KubeletIdentityClientID, "kubelet-identity-client-id", env.WithDefaultString("KUBELET_IDENTITY_CLIENT_ID", ""), "The client ID of the kubelet identity.")
 	fs.BoolVar(&o.UseSIG, "use-sig", env.WithDefaultBool("USE_SIG", false), "If set to true karpenter will use the AKS managed shared image galleries and the node image versions api. If set to false karpenter will use community image galleries. Only a subset of image features will be available in the community image galleries and this flag is only for the managed node provisioning addon.")
+	fs.StringVar(&o.TestOnlyACLImageID, "test-only-acl-image-id", env.WithDefaultString("TEST_ONLY_ACL_IMAGE_ID", ""), "[UNSUPPORTED, TEST ONLY] Full SIG image version resource ID for ACL candidate-image testing on authorized AKS Machine API test clusters.")
+	fs.StringVar(&o.TestOnlyACLImageArchitecture, "test-only-acl-image-architecture", env.WithDefaultString("TEST_ONLY_ACL_IMAGE_ARCHITECTURE", ""), "[UNSUPPORTED, TEST ONLY] ACL candidate image architecture: amd64 or arm64. Required with test-only-acl-image-id.")
+	fs.StringVar(&o.TestOnlyACLImageFIPSMode, "test-only-acl-image-fips-mode", env.WithDefaultString("TEST_ONLY_ACL_IMAGE_FIPS_MODE", ""), "[UNSUPPORTED, TEST ONLY] ACL candidate image FIPS mode: Disabled or FIPS. Required with test-only-acl-image-id.")
 	fs.StringVar(&o.SIGAccessTokenServerURL, "sig-access-token-server-url", env.WithDefaultString("SIG_ACCESS_TOKEN_SERVER_URL", ""), "The URL for the SIG access token server. Only used for AKS managed karpenter. UseSIG must be set tot true for this to take effect.")
 	fs.StringVar(&o.SIGSubscriptionID, "sig-subscription-id", env.WithDefaultString("SIG_SUBSCRIPTION_ID", ""), "The subscription ID of the shared image gallery.")
 	fs.StringVar(&o.DiskEncryptionSetID, "node-osdisk-diskencryptionset-id", env.WithDefaultString("NODE_OSDISK_DISKENCRYPTIONSET_ID", ""), "The ARM resource ID of the disk encryption set to use for customer-managed key (BYOK) encryption.")

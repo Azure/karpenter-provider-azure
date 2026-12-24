@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
+	"github.com/Azure/karpenter-provider-azure/pkg/operator/options"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/bootstrap"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/customscriptsbootstrap"
 	types "github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily/types"
@@ -39,6 +40,37 @@ const (
 	AzureContainerLinuxGen2FIPSImageDefinition    = "aclgen2fipsTL"
 	AzureContainerLinuxGen2ArmFIPSImageDefinition = "aclgen2arm64fipsTL"
 )
+
+// ACLCandidateImage returns only the configured candidate, never a published-image fallback.
+// The metadata is supplied by CI; the Machine API remains responsible for authorizing access.
+func ACLCandidateImage(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) (*NodeImage, error) {
+	opts := options.FromContext(ctx)
+	if opts.TestOnlyACLImageID == "" || lo.FromPtr(nodeClass.Spec.ImageFamily) != v1beta1.AzureContainerLinuxImageFamily {
+		return nil, nil
+	}
+	if err := opts.ValidateTestOnlyACLImage(); err != nil {
+		return nil, err
+	}
+	id, err := opts.TestOnlyACLImageResourceID()
+	if err != nil {
+		return nil, err
+	}
+	if !nodeClass.IsVTPMEnabled() || !nodeClass.IsSecureBootEnabled() || nodeClass.IsKataEnabled() ||
+		nodeClass.IsFIPSEnabled() != (opts.TestOnlyACLImageFIPSMode == string(v1beta1.FIPSModeFIPS)) {
+		return nil, fmt.Errorf("ACL candidate image requires matching FIPS mode, vTPM, Secure Boot, and no Kata")
+	}
+	if nodeClass.Spec.Versions != nil && nodeClass.Spec.Versions.NodeImageVersion != nil {
+		return nil, fmt.Errorf("ACL candidate images cannot be combined with nodeImageVersion pinning")
+	}
+	return &NodeImage{
+		ID:      opts.TestOnlyACLImageID,
+		Version: id.Name,
+		Requirements: scheduling.NewRequirements(
+			scheduling.NewRequirement(v1.LabelArchStable, v1.NodeSelectorOpIn, opts.TestOnlyACLImageArchitecture),
+			scheduling.NewRequirement(v1beta1.LabelSKUHyperVGeneration, v1.NodeSelectorOpIn, v1beta1.HyperVGenerationV2),
+		),
+	}, nil
+}
 
 type AzureContainerLinux struct {
 	Options *parameters.StaticParameters

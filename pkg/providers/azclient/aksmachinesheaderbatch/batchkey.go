@@ -37,6 +37,13 @@ func determineBatchKey(item *aksMachineCreatePayload) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(item.customImageHeaders) != 0 {
+		headers, err := json.Marshal(item.customImageHeaders)
+		if err != nil {
+			return "", err
+		}
+		jsonBytes = append(jsonBytes, headers...)
+	}
 
 	hash := sha256.Sum256(jsonBytes)
 	prefix := item.resourceGroupName + "/" + item.resourceName + "/" + item.agentPoolName + "/"

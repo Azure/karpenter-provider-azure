@@ -18,6 +18,7 @@ package aksmachinesheaderbatch
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
@@ -105,6 +106,25 @@ func TestMachineKeyFunc_TagsExcluded(t *testing.T) {
 
 	g.Expect(h2).To(gomega.Equal(h1), "tags should not affect hash")
 	g.Expect(h3).To(gomega.Equal(h1), "different tags should not affect hash")
+}
+
+func TestMachineKeyFunc_CustomImageHeaders(t *testing.T) {
+	t.Parallel()
+	g := gomega.NewWithT(t)
+	item := aksMachineCreatePayload{machineBody: tpl("Standard_D2s_v3", nil, nil)}
+	publishedKey := mustDetermineBatchKey(t, &item)
+	item.customImageHeaders = http.Header{"Osimagename": {"candidate-a"}, "Osimageversion": {"1.2.3"}}
+	candidateKey := mustDetermineBatchKey(t, &item)
+	g.Expect(candidateKey).ToNot(gomega.Equal(publishedKey))
+	same := item
+	same.customImageHeaders = http.Header{"Osimageversion": {"1.2.3"}, "Osimagename": {"candidate-a"}}
+	g.Expect(mustDetermineBatchKey(t, &same)).To(gomega.Equal(candidateKey))
+	for _, field := range []string{"OSImageSubscriptionID", "OSImageResourceGroup", "OSImageGallery", "OSImageName", "OSImageVersion", "AKSHTTPCustomFeatures"} {
+		different := item
+		different.customImageHeaders = item.customImageHeaders.Clone()
+		different.customImageHeaders.Set(field, "different")
+		g.Expect(mustDetermineBatchKey(t, &different)).ToNot(gomega.Equal(candidateKey), field)
+	}
 }
 
 func TestMachineKeyFunc_ReadOnlyFieldsExcluded(t *testing.T) {

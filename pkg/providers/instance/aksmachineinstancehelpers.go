@@ -66,7 +66,7 @@ func (p *DefaultAKSMachineProvider) buildAKSMachineTemplate(ctx context.Context,
 
 	// NodeImageVersion
 	// E.g., "AKSUbuntu-2204gen2containerd-2023.11.15"
-	nodeImageVersionPtr, err := p.configureNodeImageVersion(nodeClass, instanceType)
+	nodeImageVersionPtr, err := p.configureNodeImageVersion(ctx, nodeClass, instanceType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve node image version: %w", err)
 	}
@@ -403,10 +403,22 @@ func configureOSType(nodeClass *v1beta1.AKSNodeClass) *armcontainerservice.OSTyp
 // windows-2022-containerd-gen2 versus windows-2022-containerd), so pinning it here is what selects
 // the generation. The RP takes this value verbatim for PutMachine instead of resolving an image
 // from OSSKU.
-func (p *DefaultAKSMachineProvider) configureNodeImageVersion(nodeClass *v1beta1.AKSNodeClass, instanceType *corecloudprovider.InstanceType) (*string, error) {
+func (p *DefaultAKSMachineProvider) configureNodeImageVersion(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, instanceType *corecloudprovider.InstanceType) (*string, error) {
 	vmImageID, err := p.imageResolver.ResolveNodeImageFromNodeClass(nodeClass, instanceType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve VM image ID: %w", err)
+	}
+	if candidate, err := imagefamily.ACLCandidateImage(ctx, nodeClass); err != nil {
+		return nil, err
+	} else if candidate != nil {
+		if err := instanceType.Requirements.Compatible(candidate.Requirements, scheduling.AllowUndefinedWellKnownLabels); err != nil {
+			return nil, fmt.Errorf("instance type is incompatible with the ACL candidate image")
+		}
+		if !strings.EqualFold(vmImageID, candidate.ID) {
+			return nil, fmt.Errorf("NodeClass images have not resolved to the configured ACL candidate")
+		}
+		// An explicit NodeImageVersion takes precedence over custom-image headers in the RP.
+		return nil, nil
 	}
 	nodeImageVersion, err := utils.GetAKSMachineNodeImageVersionFromImageID(vmImageID)
 	if err != nil {

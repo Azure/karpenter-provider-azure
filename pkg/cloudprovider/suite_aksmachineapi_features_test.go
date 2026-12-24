@@ -132,8 +132,16 @@ var _ = Describe("CloudProvider", func() {
 		// Note: AKS Machine API does not support Community Image Gallery (CIG)
 		Context("Create - ImageReference and ImageProvider + Image Family", func() {
 			DescribeTable("should provision AzureContainerLinux with explicit Trusted Launch",
-				func(provisionMode string, fipsMode *v1beta1.FIPSMode, definition string, withOverrides bool) {
+				func(provisionMode string, fipsMode *v1beta1.FIPSMode, definition string, withOverrides, withCandidate bool) {
 					testOptions.ProvisionMode = provisionMode
+					if withCandidate {
+						testOptions.TestOnlyACLImageID = imagefamily.BuildImageIDSIG("12345678-1234-1234-1234-123456789012", "ci", "builds", definition, "1.2.3")
+						testOptions.TestOnlyACLImageArchitecture = "amd64"
+						testOptions.TestOnlyACLImageFIPSMode = string(v1beta1.FIPSModeDisabled)
+						if fipsMode != nil {
+							testOptions.TestOnlyACLImageFIPSMode = string(*fipsMode)
+						}
+					}
 					// Dispatch mode is captured when the provider is constructed, not read on each create.
 					azureEnv.Reset(ctx)
 					azureEnv = test.NewEnvironment(ctx, env)
@@ -159,13 +167,23 @@ var _ = Describe("CloudProvider", func() {
 					})
 					ExpectApplied(ctx, env.Client, nodeClass, nodePool)
 					ExpectObjectReconciled(ctx, env.Client, statusController, nodeClass)
+					nodeClass = ExpectExists(ctx, env.Client, nodeClass)
 					pod := coretest.UnschedulablePod(coretest.PodOptions{})
 					ExpectProvisionedAndWaitForPromises(ctx, env.Client, cluster, cloudProvider, coreProvisioner, azureEnv, pod)
 					ExpectScheduled(ctx, env.Client, pod)
 
 					Expect(azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Len()).To(Equal(1))
 					machine := azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Pop().AKSMachine
-					Expect(machine.Properties.NodeImageVersion).To(Equal(lo.ToPtr("AKSAzureLinux-" + definition + "-202608.26.0")))
+					if withCandidate {
+						// The batch fake records the defaulted response rather than the request template.
+						if provisionMode == consts.ProvisionModeAKSMachineAPI {
+							Expect(machine.Properties.NodeImageVersion).To(BeNil(), "an explicit version overrides custom-image headers")
+						}
+						Expect(nodeClass.Status.Images).To(HaveLen(1))
+						Expect(nodeClass.Status.Images[0].ID).To(Equal(testOptions.TestOnlyACLImageID))
+					} else {
+						Expect(machine.Properties.NodeImageVersion).To(Equal(lo.ToPtr("AKSAzureLinux-" + definition + "-202608.26.0")))
+					}
 					Expect(machine.Properties.OperatingSystem.OSSKU).To(Equal(lo.ToPtr(armcontainerservice.OSSKUAzureContainerLinux)))
 					Expect(machine.Properties.OperatingSystem.EnableFIPS).To(Equal(lo.ToPtr(lo.FromPtr(fipsMode) == v1beta1.FIPSModeFIPS)))
 					Expect(machine.Properties.Security.EnableVTPM).To(Equal(lo.ToPtr(true)))
@@ -185,14 +203,18 @@ var _ = Describe("CloudProvider", func() {
 						Expect(kubeletConfig.EvictionMaxPodGracePeriodInSeconds).To(Equal(lo.ToPtr(int32(120))))
 					}
 				},
-				Entry("Machine API default", consts.ProvisionModeAKSMachineAPI, nil, "aclgen2TL", false),
-				Entry("Machine API FIPS", consts.ProvisionModeAKSMachineAPI, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", false),
-				Entry("batched Machine API default", consts.ProvisionModeAKSMachineAPIHeaderBatch, nil, "aclgen2TL", false),
-				Entry("batched Machine API FIPS", consts.ProvisionModeAKSMachineAPIHeaderBatch, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", false),
-				Entry("Machine API default with kubelet overrides", consts.ProvisionModeAKSMachineAPI, nil, "aclgen2TL", true),
-				Entry("Machine API FIPS with kubelet overrides", consts.ProvisionModeAKSMachineAPI, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", true),
-				Entry("batched Machine API default with kubelet overrides", consts.ProvisionModeAKSMachineAPIHeaderBatch, nil, "aclgen2TL", true),
-				Entry("batched Machine API FIPS with kubelet overrides", consts.ProvisionModeAKSMachineAPIHeaderBatch, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", true),
+				Entry("Machine API default", consts.ProvisionModeAKSMachineAPI, nil, "aclgen2TL", false, false),
+				Entry("Machine API FIPS", consts.ProvisionModeAKSMachineAPI, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", false, false),
+				Entry("batched Machine API default", consts.ProvisionModeAKSMachineAPIHeaderBatch, nil, "aclgen2TL", false, false),
+				Entry("batched Machine API FIPS", consts.ProvisionModeAKSMachineAPIHeaderBatch, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", false, false),
+				Entry("Machine API default with kubelet overrides", consts.ProvisionModeAKSMachineAPI, nil, "aclgen2TL", true, false),
+				Entry("Machine API FIPS with kubelet overrides", consts.ProvisionModeAKSMachineAPI, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", true, false),
+				Entry("batched Machine API default with kubelet overrides", consts.ProvisionModeAKSMachineAPIHeaderBatch, nil, "aclgen2TL", true, false),
+				Entry("batched Machine API FIPS with kubelet overrides", consts.ProvisionModeAKSMachineAPIHeaderBatch, &v1beta1.FIPSModeFIPS, "aclgen2fipsTL", true, false),
+				Entry("Machine API candidate", consts.ProvisionModeAKSMachineAPI, nil, "arbitrary-candidate", false, true),
+				Entry("Machine API FIPS candidate", consts.ProvisionModeAKSMachineAPI, &v1beta1.FIPSModeFIPS, "arbitrary-fips-candidate", false, true),
+				Entry("batched Machine API candidate", consts.ProvisionModeAKSMachineAPIHeaderBatch, nil, "arbitrary-candidate", false, true),
+				Entry("batched Machine API FIPS candidate", consts.ProvisionModeAKSMachineAPIHeaderBatch, &v1beta1.FIPSModeFIPS, "arbitrary-fips-candidate", false, true),
 			)
 
 			// Ported from VM test: "should use shared image gallery images when options are set to UseSIG"

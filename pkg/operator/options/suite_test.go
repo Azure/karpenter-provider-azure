@@ -65,6 +65,9 @@ var _ = Describe("Options", func() {
 		"NODEBOOTSTRAPPING_SERVER_URL",
 		"VNET_GUID",
 		"USE_SIG",
+		"TEST_ONLY_ACL_IMAGE_ID",
+		"TEST_ONLY_ACL_IMAGE_ARCHITECTURE",
+		"TEST_ONLY_ACL_IMAGE_FIPS_MODE",
 		"SIG_ACCESS_TOKEN_SERVER_URL",
 		"SIG_ACCESS_TOKEN_SCOPE",
 		"SIG_SUBSCRIPTION_ID",
@@ -111,6 +114,60 @@ var _ = Describe("Options", func() {
 		for ev, val := range envState {
 			os.Setenv(ev, val)
 		}
+	})
+
+	Context("ACL candidate image options", func() {
+		const candidateID = "/subscriptions/12345678-1234-1234-1234-123456789012/resourceGroups/ci/providers/Microsoft.Compute/galleries/builds/images/candidate/versions/1.2.3"
+
+		BeforeEach(func() {
+			opts = test.Options(test.OptionsFields{ProvisionMode: lo.ToPtr(consts.ProvisionModeAKSMachineAPI), UseSIG: lo.ToPtr(true)})
+			opts.TestOnlyACLImageID = candidateID
+			opts.TestOnlyACLImageArchitecture = "amd64"
+			opts.TestOnlyACLImageFIPSMode = "Disabled"
+		})
+
+		DescribeTable("should validate explicit candidate metadata", func(change func(), valid bool) {
+			change()
+			if valid {
+				Expect(opts.Validate()).To(Succeed())
+			} else {
+				Expect(opts.Validate()).To(HaveOccurred())
+			}
+		},
+			Entry("single Machine API", func() {}, true),
+			Entry("batch Machine API", func() { opts.ProvisionMode = consts.ProvisionModeAKSMachineAPIHeaderBatch }, true),
+			Entry("arm64 FIPS", func() { opts.TestOnlyACLImageArchitecture, opts.TestOnlyACLImageFIPSMode = "arm64", "FIPS" }, true),
+			Entry("VM mode", func() { opts.ProvisionMode = consts.ProvisionModeAKSScriptless }, false),
+			Entry("CIG", func() { opts.UseSIG = false }, false),
+			Entry("missing architecture", func() { opts.TestOnlyACLImageArchitecture = "" }, false),
+			Entry("missing FIPS metadata", func() { opts.TestOnlyACLImageFIPSMode = "" }, false),
+			Entry("invalid architecture", func() { opts.TestOnlyACLImageArchitecture = "x64" }, false),
+			Entry("invalid FIPS mode", func() { opts.TestOnlyACLImageFIPSMode = "false" }, false),
+			Entry("missing ID", func() { opts.TestOnlyACLImageID = "" }, false),
+			Entry("latest version", func() { opts.TestOnlyACLImageID = strings.ReplaceAll(candidateID, "1.2.3", "latest") }, false),
+			Entry("non-SIG ID", func() { opts.TestOnlyACLImageID = "/CommunityGalleries/ci/images/candidate/versions/1.2.3" }, false),
+			Entry("header injection", func() {
+				opts.TestOnlyACLImageID = strings.ReplaceAll(candidateID, "candidate", "candidate\r\ninjected")
+			}, false),
+			Entry("query string", func() { opts.TestOnlyACLImageID += "?extra=true" }, false),
+			Entry("no override", func() {
+				opts.TestOnlyACLImageID, opts.TestOnlyACLImageArchitecture, opts.TestOnlyACLImageFIPSMode = "", "", ""
+			}, true),
+		)
+
+		It("should read candidate options from the environment without logging the resource ID", func() {
+			os.Setenv("TEST_ONLY_ACL_IMAGE_ID", candidateID)
+			os.Setenv("TEST_ONLY_ACL_IMAGE_ARCHITECTURE", "arm64")
+			os.Setenv("TEST_ONLY_ACL_IMAGE_FIPS_MODE", "FIPS")
+			opts = &options.Options{}
+			fs = &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+			opts.AddFlags(fs)
+			Expect(fs.Parse(nil)).To(Succeed())
+			Expect(opts.TestOnlyACLImageID).To(Equal(candidateID))
+			Expect(opts.TestOnlyACLImageArchitecture).To(Equal("arm64"))
+			Expect(opts.TestOnlyACLImageFIPSMode).To(Equal("FIPS"))
+			Expect(opts.String()).ToNot(ContainSubstring(candidateID))
+		})
 	})
 
 	Context("Core repair defaults", func() {
