@@ -211,6 +211,10 @@ settings:
   legacyNodeRepair: true
   # -- Disable cluster state metrics and events.
   disableClusterStateObservability: false
+  # -- Prevent Karpenter from adding node.kubernetes.io/exclude-from-external-load-balancers=karpenter
+  # when terminating a node, so established connections can finish during graceful pod shutdown.
+  # Pre-existing exclusion labels on Nodes and NodeClaims are preserved.
+  disableLoadBalancerExclusionOnTermination: false
 
   # -- Controls compute recommendation API behavior.
   # "disabled": No API calls are made to the compute recommendation API.
