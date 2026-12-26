@@ -181,6 +181,10 @@ spec:
             - name: DISABLE_CLUSTER_STATE_OBSERVABILITY
               value: "{{ . }}"
           {{- end }}
+          {{- with .Values.settings.disableLoadBalancerExclusionOnTermination }}
+            - name: DISABLE_LOAD_BALANCER_EXCLUSION_ON_TERMINATION
+              value: "{{ . }}"
+          {{- end }}
           {{- with .Values.settings.computeRecommendationMode }}
             - name: COMPUTE_RECOMMENDATION_MODE
               value: "{{ . }}"

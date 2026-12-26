@@ -80,6 +80,7 @@ var _ = Describe("Options", func() {
 		"PROVIDER_BATCH_MAX_DURATION",
 		"PROVIDER_BATCH_MAX_SIZE",
 		"COMPUTE_RECOMMENDATION_MODE",
+		"DISABLE_LOAD_BALANCER_EXCLUSION_ON_TERMINATION",
 		"SYSTEM_NAMESPACE",
 		"LEGACY_NODE_REPAIR",
 		"FEATURE_GATES",
@@ -205,6 +206,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("PROVIDER_BATCH_IDLE_DURATION", "1500ms")
 			os.Setenv("PROVIDER_BATCH_MAX_DURATION", "6s")
 			os.Setenv("PROVIDER_BATCH_MAX_SIZE", "42")
+			os.Setenv("DISABLE_LOAD_BALANCER_EXCLUSION_ON_TERMINATION", "true")
 			os.Setenv("SYSTEM_NAMESPACE", " kube-system ")
 			fs = &coreoptions.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
@@ -241,7 +243,8 @@ var _ = Describe("Options", func() {
 				ProviderBatchIdleDuration:      lo.ToPtr(1500 * time.Millisecond),
 				ProviderBatchMaxDuration:       lo.ToPtr(6 * time.Second),
 				ProviderBatchMaxSize:           lo.ToPtr(42),
-				SystemNamespace:                lo.ToPtr("kube-system"),
+				DisableLoadBalancerExclusionOnTermination: lo.ToPtr(true),
+				SystemNamespace: lo.ToPtr("kube-system"),
 			})
 			Expect(opts).To(BeComparableTo(expectedOpts, cmpopts.IgnoreUnexported(options.Options{})))
 			Expect(fs.Lookup("system-namespace")).To(BeNil())
@@ -1130,4 +1133,33 @@ func TestShouldUseNodeHardening(t *testing.T) {
 			g.Expect(opts.ShouldUseNodeHardening()).To(Equal(test.want))
 		})
 	}
+}
+
+func TestDisableLoadBalancerExclusionOnTerminationFlag(t *testing.T) {
+	t.Setenv("DISABLE_LOAD_BALANCER_EXCLUSION_ON_TERMINATION", "")
+
+	t.Run("defaults to false", func(t *testing.T) {
+		g := NewWithT(t)
+		fs := &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+		opts := &options.Options{}
+		opts.AddFlags(fs)
+		g.Expect(opts.DisableLoadBalancerExclusionOnTermination).To(BeFalse())
+	})
+
+	t.Run("accepts explicit true flag", func(t *testing.T) {
+		g := NewWithT(t)
+		fs := &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+		opts := &options.Options{}
+		opts.AddFlags(fs)
+		g.Expect(fs.Parse([]string{"--disable-load-balancer-exclusion-on-termination=true"})).To(Succeed())
+		g.Expect(opts.DisableLoadBalancerExclusionOnTermination).To(BeTrue())
+	})
+
+	t.Run("rejects invalid value", func(t *testing.T) {
+		g := NewWithT(t)
+		fs := &coreoptions.FlagSet{FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError)}
+		opts := &options.Options{}
+		opts.AddFlags(fs)
+		g.Expect(fs.Parse([]string{"--disable-load-balancer-exclusion-on-termination=invalid"})).ToNot(Succeed())
+	})
 }
