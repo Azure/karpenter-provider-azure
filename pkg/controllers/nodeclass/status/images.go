@@ -32,6 +32,7 @@ import (
 
 	"github.com/awslabs/operatorpkg/reasonable"
 	"github.com/mitchellh/hashstructure/v2"
+	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
@@ -64,6 +65,8 @@ type NodeImageReconciler struct {
 	inClusterKubernetesInterface kubernetes.Interface
 	systemNamespace              string
 	cm                           *pretty.ChangeMonitor
+	// refreshedWindows records, per NodeClass, the start of the last maintenance window the image list was refreshed for.
+	refreshedWindows *cache.Cache
 }
 
 func NewNodeImageReconciler(
@@ -76,6 +79,7 @@ func NewNodeImageReconciler(
 		inClusterKubernetesInterface: inClusterKubernetesInterface,
 		systemNamespace:              systemNamespace,
 		cm:                           pretty.NewChangeMonitor(),
+		refreshedWindows:             cache.New(imagefamily.ImageExpirationInterval, imagefamily.ImageCacheCleaningInterval),
 	}
 }
 
@@ -99,7 +103,8 @@ func (r *NodeImageReconciler) Register(_ context.Context, m manager.Manager) err
 //   - 2. Indirectly handle image bump for k8s upgrade
 //   - 3. Can indirectly handle bumps for any images unsupported by node features, if required to in the future
 //     Note: Currently there are no node features to be handled in this way.
-//   - 4. TODO: Update Images to latest if in an open maintenance window [retrieved from ConfigMap]
+//   - 4. Update Images to latest if in an open maintenance window [retrieved from ConfigMap]. The cached image list
+//     is refreshed once per explicitly defined window, so images released while the list was cached aren't skipped.
 //
 // Scenario B: Calculate images to be updated based on delta of available images
 //   - 5. Handles update cases when customer changes image family, SIG usage, or other means of image selectors
@@ -143,23 +148,7 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("getting nodeimages, %w", err)
 	}
-	goalImages := lo.Map(nodeImages, func(nodeImage imagefamily.NodeImage, _ int) v1beta1.NodeImage {
-		reqs := lo.Map(nodeImage.Requirements.NodeSelectorRequirements(), func(item v1.NodeSelectorRequirementWithMinValues, _ int) corev1.NodeSelectorRequirement {
-			return corev1.NodeSelectorRequirement{Key: item.Key, Operator: item.Operator, Values: item.Values}
-		})
-
-		// sorted for consistency
-		sort.Slice(reqs, func(i, j int) bool {
-			if len(reqs[i].Key) != len(reqs[j].Key) {
-				return len(reqs[i].Key) < len(reqs[j].Key)
-			}
-			return reqs[i].Key < reqs[j].Key
-		})
-		return v1beta1.NodeImage{
-			ID:           nodeImage.ID,
-			Requirements: reqs,
-		}
-	})
+	goalImages := toStatusNodeImages(nodeImages)
 
 	var pinningShouldUpdate bool
 	if reqImgVer != "" {
@@ -181,9 +170,22 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 	shouldUpdate := imageVersionsUnready(nodeClass) || pinningShouldUpdate || unpinning
 	if !shouldUpdate {
 		// Case 4: Check if the maintenance window is open
-		shouldUpdate, err = r.isMaintenanceWindowOpen(ctx)
+		var windowStart time.Time
+		shouldUpdate, windowStart, err = r.isMaintenanceWindowOpen(ctx)
 		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("checking maintenance window, %w", err)
+		}
+		// The image list is cached for ImageExpirationInterval, which can span a whole window. Refresh it once per window
+		// so that an image released after the list was cached is rolled out in this window rather than the next one.
+		if shouldUpdate && reqImgVer == "" && r.needsWindowRefresh(nodeClass, windowStart) {
+			// On failure, fall back to the cached images and retry the refresh on the next reconcile
+			if refreshedImages, refreshErr := r.nodeImageProvider.Refresh(ctx, nodeClass); refreshErr != nil {
+				logger.Error(refreshErr, "failed to refresh available images for open maintenance window, using cached images", "maintenanceWindowStart", windowStart)
+			} else {
+				r.refreshedWindows.SetDefault(string(nodeClass.UID), windowStart)
+				logger.Info("refreshed available images for open maintenance window", "maintenanceWindowStart", windowStart)
+				goalImages = toStatusNodeImages(refreshedImages)
+			}
 		}
 	}
 	if !shouldUpdate {
@@ -230,20 +232,20 @@ func imageVersionsUnready(nodeClass *v1beta1.AKSNodeClass) bool {
 // range from the ConfigMap into its own helper function using channel as a parameter.
 //
 //nolint:gocyclo
-func (r *NodeImageReconciler) isMaintenanceWindowOpen(ctx context.Context) (bool, error) {
+func (r *NodeImageReconciler) isMaintenanceWindowOpen(ctx context.Context) (bool, time.Time, error) {
 	logger := log.FromContext(ctx)
 	if r.systemNamespace == "" {
 		// We fail open here, since the default case should be to upgrade
-		return true, nil
+		return true, time.Time{}, nil
 	}
 
 	mwConfigMap, err := r.inClusterKubernetesInterface.CoreV1().ConfigMaps(r.systemNamespace).Get(ctx, maintenanceWindowConfigMapName, metav1.GetOptions{})
 	if err != nil {
 		if errors.IsNotFound(err) {
 			// We fail open here, since the default case should be to upgrade
-			return true, nil
+			return true, time.Time{}, nil
 		}
-		return false, fmt.Errorf("error getting maintenance window configmap, %w", err)
+		return false, time.Time{}, fmt.Errorf("error getting maintenance window configmap, %w", err)
 	}
 	// Monitoring the entire ConfigMap's data might catch more data changes than we care about. However, I think it makes sense to monitor
 	//     here as it does catch the entire spread of cases we care about, and will give us direct insight on the raw data.
@@ -257,7 +259,7 @@ func (r *NodeImageReconciler) isMaintenanceWindowOpen(ctx context.Context) (bool
 	}
 	if len(mwConfigMap.Data) == 0 {
 		// An empty configmap means there's no maintenance windows defined, and its up to us when to preform maintenance
-		return true, nil
+		return true, time.Time{}, nil
 	}
 
 	nextNodeOSMWStartStr, okStart := mwConfigMap.Data[fmt.Sprintf(configMapStartTimeFormat, nodeOSMaintenanceWindowChannel)]
@@ -271,23 +273,53 @@ func (r *NodeImageReconciler) isMaintenanceWindowOpen(ctx context.Context) (bool
 	}
 	if !okStart && !okEnd {
 		// No maintenance window defined for aksManagedNodeOSUpgradeSchedule, so its up to us when to preform maintenance
-		return true, nil
+		return true, time.Time{}, nil
 	} else if (okStart && !okEnd) || (!okStart && okEnd) {
-		return false, fmt.Errorf("unexpected state, with incomplete maintenance window data for channel %s", nodeOSMaintenanceWindowChannel)
+		return false, time.Time{}, fmt.Errorf("unexpected state, with incomplete maintenance window data for channel %s", nodeOSMaintenanceWindowChannel)
 	}
 
 	nextNodeOSMWStart, err := time.Parse(time.RFC3339, nextNodeOSMWStartStr)
 	if err != nil {
-		return false, fmt.Errorf("error parsing maintenance window start time for channel %s, %w", nodeOSMaintenanceWindowChannel, err)
+		return false, time.Time{}, fmt.Errorf("error parsing maintenance window start time for channel %s, %w", nodeOSMaintenanceWindowChannel, err)
 	}
 	nextNodeOSMWEnd, err := time.Parse(time.RFC3339, nextNodeOSMWEndStr)
 	if err != nil {
-		return false, fmt.Errorf("error parsing maintenance window end time for channel %s, %w", nodeOSMaintenanceWindowChannel, err)
+		return false, time.Time{}, fmt.Errorf("error parsing maintenance window end time for channel %s, %w", nodeOSMaintenanceWindowChannel, err)
 	}
 
 	now := time.Now().UTC()
 
-	return now.After(nextNodeOSMWStart.UTC()) && now.Before(nextNodeOSMWEnd.UTC()), nil
+	return now.After(nextNodeOSMWStart.UTC()) && now.Before(nextNodeOSMWEnd.UTC()), nextNodeOSMWStart.UTC(), nil
+}
+
+// needsWindowRefresh reports whether the image list hasn't been refreshed yet for the open maintenance window starting at
+// windowStart. A zero windowStart means no window is explicitly defined, in which case the regular image cache cadence applies.
+func (r *NodeImageReconciler) needsWindowRefresh(nodeClass *v1beta1.AKSNodeClass, windowStart time.Time) bool {
+	if windowStart.IsZero() {
+		return false
+	}
+	refreshedStart, ok := r.refreshedWindows.Get(string(nodeClass.UID))
+	return !ok || !refreshedStart.(time.Time).Equal(windowStart)
+}
+
+func toStatusNodeImages(nodeImages []imagefamily.NodeImage) []v1beta1.NodeImage {
+	return lo.Map(nodeImages, func(nodeImage imagefamily.NodeImage, _ int) v1beta1.NodeImage {
+		reqs := lo.Map(nodeImage.Requirements.NodeSelectorRequirements(), func(item v1.NodeSelectorRequirementWithMinValues, _ int) corev1.NodeSelectorRequirement {
+			return corev1.NodeSelectorRequirement{Key: item.Key, Operator: item.Operator, Values: item.Values}
+		})
+
+		// sorted for consistency
+		sort.Slice(reqs, func(i, j int) bool {
+			if len(reqs[i].Key) != len(reqs[j].Key) {
+				return len(reqs[i].Key) < len(reqs[j].Key)
+			}
+			return reqs[i].Key < reqs[j].Key
+		})
+		return v1beta1.NodeImage{
+			ID:           nodeImage.ID,
+			Requirements: reqs,
+		}
+	})
 }
 
 // overrideAnyGoalStateVersionsWithExisting: will look over all the discovered images, and choose to either keep the existing version if already found in the status

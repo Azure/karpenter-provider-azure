@@ -17,9 +17,11 @@ limitations under the License.
 package status_test
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/karpenter-provider-azure/pkg/apis/v1beta1"
 	"github.com/Azure/karpenter-provider-azure/pkg/controllers/nodeclass/status"
 	"github.com/Azure/karpenter-provider-azure/pkg/providers/imagefamily"
@@ -38,12 +40,30 @@ import (
 )
 
 const (
-	oldcigImageVersion   = "202410.09.0"
-	newCIGImageVersion   = "202501.02.0"
-	oldSIGImageVersion   = "202410.09.0"
-	newSIGImageVersion   = "202608.26.0"
-	rollbackImageVersion = "202409.03.0"
+	oldcigImageVersion    = "202410.09.0"
+	newCIGImageVersion    = "202501.02.0"
+	oldSIGImageVersion    = "202410.09.0"
+	newSIGImageVersion    = "202608.26.0"
+	rollbackImageVersion  = "202409.03.0"
+	laterImageVersion     = "202609.01.0"
+	evenLaterImageVersion = "202609.08.0"
 )
+
+// publishImageVersion makes the fake gallery APIs return the given version for every supported image definition
+func publishImageVersion(useSIG bool, imageVersion string) {
+	GinkgoHelper()
+	if !useSIG {
+		azureEnv.CommunityImageVersionsAPI.Reset()
+		azureEnv.CommunityImageVersionsAPI.ImageVersions.Append(&armcompute.CommunityGalleryImageVersion{Name: lo.ToPtr(imageVersion)})
+		return
+	}
+	azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = nil
+	current, err := azureEnv.NodeImageVersionsAPI.List(ctx, "")
+	Expect(err).ToNot(HaveOccurred())
+	azureEnv.NodeImageVersionsAPI.OverrideNodeImageVersions = lo.Map(current, func(image *armcontainerservice.NodeImageVersion, _ int) *armcontainerservice.NodeImageVersion {
+		return &armcontainerservice.NodeImageVersion{OS: image.OS, SKU: image.SKU, Version: lo.ToPtr(imageVersion)}
+	})
+}
 
 func getExpectedTestCommunityImages(
 	k8sVersion string,
@@ -446,6 +466,59 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 
 						ExpectReadyWithImages(nodeClass, testCase.latestVersion, testCase.expectedImages)
 					})
+
+					It("Should refresh cached NodeImages once when the maintenance window opens", func() {
+						// Images are listed and cached while the window is closed
+						ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
+						_, err := imageReconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						ExpectReadyWithImages(nodeClass, testCase.oldVersion, testCase.expectedImages)
+
+						// A newer image is released while the list is still cached, then the window opens
+						publishImageVersion(testCase.useSIG, laterImageVersion)
+						ExpectApplied(ctx, env.Client, getOpenMWConfigMap())
+						_, err = imageReconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						ExpectReadyWithImages(nodeClass, laterImageVersion, testCase.expectedImages)
+
+						// The list is only refreshed once per window, later reconciles use the cache again
+						publishImageVersion(testCase.useSIG, evenLaterImageVersion)
+						_, err = imageReconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						ExpectReadyWithImages(nodeClass, laterImageVersion, testCase.expectedImages)
+					})
+
+					It("Should not refresh cached NodeImages when no maintenance window is defined", func() {
+						ExpectApplied(ctx, env.Client, getEmptyMWConfigMap())
+						_, err := imageReconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						ExpectReadyWithImages(nodeClass, testCase.latestVersion, testCase.expectedImages)
+
+						publishImageVersion(testCase.useSIG, laterImageVersion)
+						_, err = imageReconciler.Reconcile(ctx, nodeClass)
+						Expect(err).ToNot(HaveOccurred())
+						ExpectReadyWithImages(nodeClass, testCase.latestVersion, testCase.expectedImages)
+					})
+
+					if testCase.useSIG {
+						It("Should fall back to cached NodeImages when the window refresh fails, and retry it", func() {
+							ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
+							_, err := imageReconciler.Reconcile(ctx, nodeClass)
+							Expect(err).ToNot(HaveOccurred())
+
+							azureEnv.NodeImageVersionsAPI.Error = fmt.Errorf("node image API unavailable")
+							ExpectApplied(ctx, env.Client, getOpenMWConfigMap())
+							_, err = imageReconciler.Reconcile(ctx, nodeClass)
+							Expect(err).ToNot(HaveOccurred())
+							ExpectReadyWithImages(nodeClass, testCase.latestVersion, testCase.expectedImages)
+
+							azureEnv.NodeImageVersionsAPI.Error = nil
+							publishImageVersion(testCase.useSIG, laterImageVersion)
+							_, err = imageReconciler.Reconcile(ctx, nodeClass)
+							Expect(err).ToNot(HaveOccurred())
+							ExpectReadyWithImages(nodeClass, laterImageVersion, testCase.expectedImages)
+						})
+					}
 
 					It("Should error when ConfigMap is malformed (missing endtime)", func() {
 						configMap := getOpenMWConfigMap()

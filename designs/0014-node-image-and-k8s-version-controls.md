@@ -323,6 +323,7 @@ That means:
 1. reconcile may discover a newer gallery version and publish it into `status.observedVersions.latestImageVersion`
 2. `status.images` may remain on the previous effective set while the maintenance window is closed
 3. once the maintenance window opens, reconcile may publish the newer effective set into `status.images`
+4. the first reconcile in an explicitly defined maintenance window refreshes the cached image list, so a version released while the list was cached isn't deferred to the next window
 
 This preserves the current separation between “latest known” and “currently effective.”
 
