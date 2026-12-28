@@ -186,6 +186,11 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 				logger.Info("refreshed available images for open maintenance window", "maintenanceWindowStart", windowStart)
 				goalImages = toStatusNodeImages(refreshedImages)
 			}
+			// Refresh calls Azure, so recheck the window to avoid publishing image updates after it closed
+			shouldUpdate, _, err = r.isMaintenanceWindowOpen(ctx)
+			if err != nil {
+				return reconcile.Result{}, fmt.Errorf("checking maintenance window, %w", err)
+			}
 		}
 	}
 	if !shouldUpdate {

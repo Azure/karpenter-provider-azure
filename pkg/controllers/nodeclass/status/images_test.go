@@ -17,6 +17,7 @@ limitations under the License.
 package status_test
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -144,6 +145,16 @@ func getExpectedTestSIGImages(version string) []v1beta1.NodeImage {
 	nodeClass.Status.KubernetesVersion = lo.ToPtr(testK8sVersion)
 	test.ApplySIGImagesWithVersion(nodeClass, version)
 	return nodeClass.Status.Images
+}
+
+// windowClosingImageProvider closes the maintenance window while a refresh is in flight
+type windowClosingImageProvider struct {
+	imagefamily.NodeImageProvider
+}
+
+func (p *windowClosingImageProvider) Refresh(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) ([]imagefamily.NodeImage, error) {
+	ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
+	return p.NodeImageProvider.Refresh(ctx, nodeClass)
 }
 
 func getClosedMWConfigMap() *corev1.ConfigMap {
@@ -501,6 +512,19 @@ var _ = Describe("NodeClass NodeImage Status Controller", func() {
 					})
 
 					if testCase.useSIG {
+						It("Should not publish refreshed NodeImages when the window closes during the refresh", func() {
+							ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
+							_, err := imageReconciler.Reconcile(ctx, nodeClass)
+							Expect(err).ToNot(HaveOccurred())
+
+							publishImageVersion(testCase.useSIG, laterImageVersion)
+							ExpectApplied(ctx, env.Client, getOpenMWConfigMap())
+							closingReconciler := status.NewNodeImageReconciler(&windowClosingImageProvider{NodeImageProvider: azureEnv.ImageProvider}, env.KubernetesInterface, "kube-system")
+							_, err = closingReconciler.Reconcile(ctx, nodeClass)
+							Expect(err).ToNot(HaveOccurred())
+							ExpectReadyWithImages(nodeClass, testCase.oldVersion, testCase.expectedImages)
+						})
+
 						It("Should fall back to cached NodeImages when the window refresh fails, and retry it", func() {
 							ExpectApplied(ctx, env.Client, getClosedMWConfigMap())
 							_, err := imageReconciler.Reconcile(ctx, nodeClass)
