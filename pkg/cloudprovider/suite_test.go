@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/capacitybuffer"
 	"sigs.k8s.io/karpenter/pkg/controllers/dynamicresources/deviceallocation"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
+	"sigs.k8s.io/karpenter/pkg/controllers/node/legacyrepair"
 	"sigs.k8s.io/karpenter/pkg/controllers/nodeoverlay"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
@@ -102,7 +103,7 @@ var _ = BeforeSuite(func() {
 	env = coretest.NewEnvironment(
 		coretest.WithCRDs(apis.CRDs...),
 		coretest.WithCRDs(v1alpha1.CRDs...),
-		coretest.WithFieldIndexers(coretest.NodeProviderIDFieldIndexer(ctx)))
+		coretest.WithFieldIndexers(coretest.NodeProviderIDFieldIndexer(ctx), coretest.NodeClaimProviderIDFieldIndexer(ctx)))
 
 	ctx = coreoptions.ToContext(ctx, coretest.Options())
 	ctx, stop = context.WithCancel(ctx)
@@ -365,10 +366,14 @@ var _ = Describe("CloudProvider", func() {
 			}))
 			legacyProvider := New(nil, nil, nil, nil, nil, nil, nil, legacyRepairMode)
 			Expect(legacyProvider.RepairPolicies()).To(HaveLen(4))
+			legacyToleration := toleration
+			if conditionType == SpotConditionPreemptionScheduled {
+				legacyToleration = time.Minute
+			}
 			Expect(legacyProvider.RepairPolicies()).To(ContainElement(corecloudprovider.RepairPolicy{
 				ConditionType:      conditionType,
 				ConditionStatus:    conditionStatus,
-				TolerationDuration: toleration,
+				TolerationDuration: legacyToleration,
 				Action:             corecloudprovider.ReplaceNode,
 			}))
 
@@ -411,6 +416,30 @@ var _ = Describe("CloudProvider", func() {
 				Expect(policy.ReasonRegex).To(BeEmpty())
 				Expect(policy.TerminationGracePeriod).To(BeNil())
 			}
+		})
+
+		It("should wait one minute before legacy Spot repair starts", func() {
+			repairCtx := coreoptions.ToContext(ctx, coretest.Options(coretest.OptionsFields{
+				FeatureGates: coretest.FeatureGates{NodeRepair: lo.ToPtr(true)}, LegacyNodeRepair: lo.ToPtr(true),
+			}))
+			provider := New(nil, nil, nil, nil, nil, nil, nil, legacyRepairMode)
+			clk := clock.NewFakeClock(time.Now().UTC().Truncate(time.Second))
+			source, node := coretest.NodeClaimAndNode(karpv1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Finalizers: []string{karpv1.TerminationFinalizer}, Labels: map[string]string{karpv1.NodePoolLabelKey: nodePool.Name}},
+				Spec:       karpv1.NodeClaimSpec{NodeClassRef: nodeClaim.Spec.NodeClassRef},
+			})
+			node.Status.Conditions = []v1.NodeCondition{{Type: SpotConditionPreemptionScheduled, Status: v1.ConditionTrue, LastTransitionTime: metav1.NewTime(clk.Now())}}
+			ExpectApplied(repairCtx, env.Client, nodePool, source, node)
+			controller := legacyrepair.NewController(env.Client, provider, clk, coretest.NewEventRecorder())
+			clk.Step(59 * time.Second)
+			ExpectObjectReconciled(repairCtx, env.Client, controller, node)
+			Expect(ExpectExists(repairCtx, env.Client, source).DeletionTimestamp.IsZero()).To(BeTrue())
+			Expect(ExpectExists(repairCtx, env.Client, source).Annotations).NotTo(HaveKey(karpv1.NodeClaimTerminationTimestampAnnotationKey))
+			clk.Step(time.Second)
+			ExpectObjectReconciled(repairCtx, env.Client, controller, node)
+			stored := ExpectExists(repairCtx, env.Client, source)
+			Expect(stored.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(stored.Annotations[karpv1.NodeClaimTerminationTimestampAnnotationKey]).To(Equal(clk.Now().Format(time.RFC3339)))
 		})
 
 		It("should not construct the new matcher for legacy repair", func() {
