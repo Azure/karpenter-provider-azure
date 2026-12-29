@@ -26,6 +26,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -92,6 +93,46 @@ var _ = Describe("CEL/Validation", func() {
 				},
 			},
 		}
+	})
+	Context("LinuxOSConfig sysctl bounds", func() {
+		DescribeTable("should validate OS defaults and RAM-scaled limits", func(field string, value int64, valid bool) {
+			nodeClass := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "karpenter.azure.com/v1alpha2",
+				"kind":       "AKSNodeClass",
+				"metadata":   map[string]any{"name": strings.ToLower(randomdata.SillyName())},
+				"spec": map[string]any{"linuxOSConfig": map[string]any{
+					"sysctls": map[string]any{field: value},
+				}},
+			}}
+			err := env.Client.Create(ctx, nodeClass)
+			if valid {
+				Expect(err).ToNot(HaveOccurred())
+			} else {
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected schema validation error, got %v", err)
+			}
+		},
+			Entry("Ubuntu 24.04 map count default", "vmMaxMapCount", int64(1048576), true),
+			Entry("map count minimum", "vmMaxMapCount", int64(65530), true),
+			Entry("map count below minimum", "vmMaxMapCount", int64(65529), false),
+			Entry("map count API maximum", "vmMaxMapCount", int64(2147483647), true),
+			Entry("map count above API maximum", "vmMaxMapCount", int64(2147483648), false),
+			Entry("large-node thread count", "kernelThreadsMax", int64(1048576), true),
+			Entry("thread count minimum", "kernelThreadsMax", int64(20), true),
+			Entry("thread count below minimum", "kernelThreadsMax", int64(19), false),
+			Entry("thread count kernel maximum", "kernelThreadsMax", int64(1073741823), true),
+			Entry("thread count above kernel maximum", "kernelThreadsMax", int64(1073741824), false),
+			Entry("large-node conntrack count", "netNetfilterNfConntrackMax", int64(4194304), true),
+			Entry("conntrack count minimum", "netNetfilterNfConntrackMax", int64(131072), true),
+			Entry("conntrack count below minimum", "netNetfilterNfConntrackMax", int64(131071), false),
+			Entry("conntrack count API maximum", "netNetfilterNfConntrackMax", int64(2147483647), true),
+			Entry("conntrack count above API maximum", "netNetfilterNfConntrackMax", int64(2147483648), false),
+			Entry("large-node conntrack buckets", "netNetfilterNfConntrackBuckets", int64(1048576), true),
+			Entry("conntrack buckets minimum", "netNetfilterNfConntrackBuckets", int64(65536), true),
+			Entry("conntrack buckets below minimum", "netNetfilterNfConntrackBuckets", int64(65535), false),
+			Entry("conntrack buckets kernel maximum", "netNetfilterNfConntrackBuckets", int64(536870911), true),
+			Entry("conntrack buckets above kernel maximum", "netNetfilterNfConntrackBuckets", int64(536870912), false),
+			Entry("conntrack buckets at int32 maximum", "netNetfilterNfConntrackBuckets", int64(2147483647), false),
+		)
 	})
 	Context("Kubelet overrides", func() {
 		DescribeTable("should validate kubeReserved", func(kubeReserved *v1alpha2.KubeReserved, expected bool) {

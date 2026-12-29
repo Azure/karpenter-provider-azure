@@ -75,7 +75,7 @@ var _ = Describe("LinuxOSConfig", func() {
 				FsFileMax:                      lo.ToPtr[int32](12000),
 				FsInotifyMaxUserWatches:        lo.ToPtr[int32](781250),
 				FsNrOpen:                       lo.ToPtr[int32](2097152),
-				KernelThreadsMax:               lo.ToPtr[int32](100000),
+				KernelThreadsMax:               lo.ToPtr[int32](1048576),
 				NetCoreNetdevMaxBacklog:        lo.ToPtr[int32](2000),
 				NetCoreOptmemMax:               lo.ToPtr[int32](40960),
 				NetCoreRmemDefault:             lo.ToPtr[int32](262144),
@@ -94,9 +94,9 @@ var _ = Describe("LinuxOSConfig", func() {
 				NetIPv4TCPMaxSynBacklog:        lo.ToPtr[int32](8192),
 				NetIPv4TCPMaxTwBuckets:         lo.ToPtr[int32](32000),
 				NetIPv4TCPTwReuse:              lo.ToPtr(true),
-				NetNetfilterNfConntrackMax:     lo.ToPtr[int32](524288),
-				NetNetfilterNfConntrackBuckets: lo.ToPtr[int32](131072),
-				VMMaxMapCount:                  lo.ToPtr[int32](128000),
+				NetNetfilterNfConntrackMax:     lo.ToPtr[int32](4194304),
+				NetNetfilterNfConntrackBuckets: lo.ToPtr[int32](1048576),
+				VMMaxMapCount:                  lo.ToPtr[int32](1048576),
 				VMSwappiness:                   lo.ToPtr[int32](10),
 				VMVfsCachePressure:             lo.ToPtr[int32](50),
 			},
@@ -151,7 +151,7 @@ var _ = Describe("LinuxOSConfig", func() {
 		Expect(logs).To(ContainSubstring("fs.file-max = 12000"))
 		Expect(logs).To(ContainSubstring("fs.inotify.max_user_watches = 781250"))
 		Expect(logs).To(ContainSubstring("fs.nr_open = 2097152"))
-		Expect(logs).To(ContainSubstring("kernel.threads-max = 100000"))
+		Expect(logs).To(ContainSubstring("kernel.threads-max = 1048576"))
 		Expect(logs).To(ContainSubstring("net.core.netdev_max_backlog = 2000"))
 		Expect(logs).To(ContainSubstring("net.core.optmem_max = 40960"))
 		Expect(logs).To(ContainSubstring("net.core.rmem_default = 262144"))
@@ -170,9 +170,9 @@ var _ = Describe("LinuxOSConfig", func() {
 		Expect(logs).To(ContainSubstring("net.ipv4.tcp_max_syn_backlog = 8192"))
 		Expect(logs).To(ContainSubstring("net.ipv4.tcp_max_tw_buckets = 32000"))
 		Expect(logs).To(ContainSubstring("net.ipv4.tcp_tw_reuse = 1"))
-		Expect(logs).To(ContainSubstring("net.netfilter.nf_conntrack_max = 524288"))
-		Expect(logs).To(ContainSubstring("net.netfilter.nf_conntrack_buckets = 131072"))
-		Expect(logs).To(ContainSubstring("vm.max_map_count = 128000"))
+		Expect(logs).To(ContainSubstring("net.netfilter.nf_conntrack_max = 4194304"))
+		Expect(logs).To(ContainSubstring("net.netfilter.nf_conntrack_buckets = 1048576"))
+		Expect(logs).To(ContainSubstring("vm.max_map_count = 1048576"))
 		Expect(logs).To(ContainSubstring("vm.swappiness = 10"))
 		Expect(logs).To(ContainSubstring("vm.vfs_cache_pressure = 50"))
 	})

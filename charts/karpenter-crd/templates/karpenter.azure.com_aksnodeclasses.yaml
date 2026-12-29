@@ -430,7 +430,7 @@ spec:
                           kernelThreadsMax specifies the maximum number of threads that can be created.
                           Maps to kernel.threads-max.
                         format: int32
-                        maximum: 513785
+                        maximum: 1073741823
                         minimum: 20
                         type: integer
                       netCoreNetdevMaxBacklog:
@@ -579,7 +579,7 @@ spec:
                           netNetfilterNfConntrackBuckets specifies the size of the hash table used by nf_conntrack module.
                           Maps to net.netfilter.nf_conntrack_buckets.
                         format: int32
-                        maximum: 524288
+                        maximum: 536870911
                         minimum: 65536
                         type: integer
                       netNetfilterNfConntrackMax:
@@ -587,7 +587,7 @@ spec:
                           netNetfilterNfConntrackMax specifies the maximum number of connections tracked by the nf_conntrack module.
                           Maps to net.netfilter.nf_conntrack_max.
                         format: int32
-                        maximum: 2097152
+                        maximum: 2147483647
                         minimum: 131072
                         type: integer
                       vmMaxMapCount:
@@ -595,7 +595,7 @@ spec:
                           vmMaxMapCount specifies the maximum number of memory map areas a process may have.
                           Maps to vm.max_map_count.
                         format: int32
-                        maximum: 262144
+                        maximum: 2147483647
                         minimum: 65530
                         type: integer
                       vmSwappiness:
@@ -1833,7 +1833,7 @@ spec:
                           kernelThreadsMax specifies the maximum number of threads that can be created.
                           Maps to kernel.threads-max.
                         format: int32
-                        maximum: 513785
+                        maximum: 1073741823
                         minimum: 20
                         type: integer
                       netCoreNetdevMaxBacklog:
@@ -1982,7 +1982,7 @@ spec:
                           netNetfilterNfConntrackBuckets specifies the size of the hash table used by nf_conntrack module.
                           Maps to net.netfilter.nf_conntrack_buckets.
                         format: int32
-                        maximum: 524288
+                        maximum: 536870911
                         minimum: 65536
                         type: integer
                       netNetfilterNfConntrackMax:
@@ -1990,7 +1990,7 @@ spec:
                           netNetfilterNfConntrackMax specifies the maximum number of connections tracked by the nf_conntrack module.
                           Maps to net.netfilter.nf_conntrack_max.
                         format: int32
-                        maximum: 2097152
+                        maximum: 2147483647
                         minimum: 131072
                         type: integer
                       vmMaxMapCount:
@@ -1998,7 +1998,7 @@ spec:
                           vmMaxMapCount specifies the maximum number of memory map areas a process may have.
                           Maps to vm.max_map_count.
                         format: int32
-                        maximum: 262144
+                        maximum: 2147483647
                         minimum: 65530
                         type: integer
                       vmSwappiness:

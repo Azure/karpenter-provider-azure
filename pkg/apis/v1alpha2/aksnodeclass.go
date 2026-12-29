@@ -758,7 +758,7 @@ type SysctlConfiguration struct {
 	// kernelThreadsMax specifies the maximum number of threads that can be created.
 	// Maps to kernel.threads-max.
 	// +kubebuilder:validation:Minimum=20
-	// +kubebuilder:validation:Maximum=513785
+	// +kubebuilder:validation:Maximum=1073741823
 	// +optional
 	KernelThreadsMax *int32 `json:"kernelThreadsMax,omitempty"`
 	// netCoreNetdevMaxBacklog specifies the maximum number of packets queued on the INPUT side.
@@ -871,19 +871,19 @@ type SysctlConfiguration struct {
 	// netNetfilterNfConntrackBuckets specifies the size of the hash table used by nf_conntrack module.
 	// Maps to net.netfilter.nf_conntrack_buckets.
 	// +kubebuilder:validation:Minimum=65536
-	// +kubebuilder:validation:Maximum=524288
+	// +kubebuilder:validation:Maximum=536870911
 	// +optional
 	NetNetfilterNfConntrackBuckets *int32 `json:"netNetfilterNfConntrackBuckets,omitempty"`
 	// netNetfilterNfConntrackMax specifies the maximum number of connections tracked by the nf_conntrack module.
 	// Maps to net.netfilter.nf_conntrack_max.
 	// +kubebuilder:validation:Minimum=131072
-	// +kubebuilder:validation:Maximum=2097152
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	NetNetfilterNfConntrackMax *int32 `json:"netNetfilterNfConntrackMax,omitempty"`
 	// vmMaxMapCount specifies the maximum number of memory map areas a process may have.
 	// Maps to vm.max_map_count.
 	// +kubebuilder:validation:Minimum=65530
-	// +kubebuilder:validation:Maximum=262144
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	VMMaxMapCount *int32 `json:"vmMaxMapCount,omitempty"`
 	// vmSwappiness specifies the kernel's tendency to swap memory pages. Higher values increase aggressiveness, lower values decrease it.
