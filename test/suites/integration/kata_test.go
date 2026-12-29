@@ -30,10 +30,12 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-// kataRuntimeClassName is the RuntimeClass AKS creates on clusters with Pod Sandboxing enabled.
 const (
+	// kataRuntimeClassName is the RuntimeClass AKS creates on clusters with Pod Sandboxing enabled.
 	kataRuntimeClassName = "kata-vm-isolation"
-	kataKernelName       = "mshv1"
+	// kataGuestKernelPattern matches the Kata guest kernel release (e.g. 6.18.58.mshv4-1.azl3). The
+	// mshv number changes when the node image updates its Kata packages, so accept any number.
+	kataGuestKernelPattern = `[.]mshv\d+(?:-|$)`
 )
 
 var _ = Describe("Kata (Pod Sandboxing)", func() {
@@ -81,7 +83,7 @@ var _ = Describe("Kata (Pod Sandboxing)", func() {
 		guestKernel := strings.TrimSpace(strings.SplitN(env.EventuallyGetPodLogs(pod), "\n", 2)[0])
 		By("guest kernel: " + guestKernel + ", host kernel: " + node.Status.NodeInfo.KernelVersion)
 		Expect(guestKernel).ToNot(BeEmpty())
-		Expect(guestKernel).To(MatchRegexp(`[.]`+kataKernelName+`(?:-|$)`),
+		Expect(guestKernel).To(MatchRegexp(kataGuestKernelPattern),
 			"pod kernel does not use the expected Kata sandbox kernel name")
 		Expect(guestKernel).ToNot(Equal(node.Status.NodeInfo.KernelVersion),
 			"pod kernel matches the host kernel, so it did not run in a Kata sandbox VM")
