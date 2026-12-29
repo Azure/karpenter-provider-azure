@@ -164,16 +164,16 @@ func setupAKSMachineBeginCreateErrorTestCases() []aksMachineBeginCreateErrorTest
 			withHandlableError("InvalidAvailabilityZone", "The requested zone is not supported.").
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
-		newAKSMachineBeginCreateErrorTestCase("VM size unavailable in eligible regional hardware clusters").
+		newAKSMachineBeginCreateErrorTestCase("VM size unavailable in eligible regional hardware clusters for spot").
 			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand, regionalSpot).
-			withZoneAndCapacity(zones.Regional, karpv1.CapacityTypeOnDemand).
+			withZoneAndCapacity(zones.Regional, karpv1.CapacityTypeSpot).
 			withHandlableError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
 			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
 			expectReason(SKUNotAvailableReason).
-			expectUnavailable(defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand)).
+			expectUnavailable(defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot)).
 			expectAvailable(
-				offeringInformation(zones.Regional, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
-				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot),
+				offeringInformation(zones.Regional, karpv1.CapacityTypeSpot, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
 				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
 				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
 			).
