@@ -81,7 +81,7 @@ func NewAKSMachineBeginCreateErrorHandler(unavailableOfferings *cache.Unavailabl
 			},
 			{
 				match: func(he *HandlableError) bool {
-					return he != nil && sdkerrors.IsVMSizeUnavailableInHardwareClustersError(he.Code, he.Message)
+					return he != nil && he.Code == sdkerrors.InvalidParameterErrorCode
 				},
 				handle: handleVMSizeUnavailableInHardwareClustersError,
 			},
