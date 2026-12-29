@@ -351,6 +351,10 @@ func (a AKS) applyOptions(nbv *NodeBootstrapVariables) {
 	if minorVersion < 31 {
 		kubeletFlagsBase["--keep-terminated-pod-volumes"] = "false"
 	}
+	if minorVersion >= 31 {
+		// Parallel image pulls, as on AKS from 1.31 (Azure/AKS#4499).
+		kubeletFlagsBase["--serialize-image-pulls"] = "false"
+	}
 	if minorVersion >= 34 {
 		delete(kubeletFlagsBase, "--cloud-config")
 	}
@@ -436,6 +440,9 @@ func kubeletConfigToMap(kubeletConfig *KubeletConfiguration) map[string]string {
 	}
 	if kubeletConfig.ImageGCLowThresholdPercent != nil {
 		args["--image-gc-low-threshold"] = fmt.Sprintf("%d", lo.FromPtr(kubeletConfig.ImageGCLowThresholdPercent))
+	}
+	if kubeletConfig.SerializeImagePulls != nil {
+		args["--serialize-image-pulls"] = fmt.Sprintf("%t", lo.FromPtr(kubeletConfig.SerializeImagePulls))
 	}
 	if kubeletConfig.CPUCFSQuota != nil {
 		args["--cpu-cfs-quota"] = fmt.Sprintf("%t", lo.FromPtr(kubeletConfig.CPUCFSQuota))

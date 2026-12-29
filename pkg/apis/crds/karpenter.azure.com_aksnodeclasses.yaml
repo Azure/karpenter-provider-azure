@@ -337,6 +337,12 @@ spec:
                       Default: -1
                     format: int64
                     type: integer
+                  serializeImagePulls:
+                    description: |-
+                      serializeImagePulls pulls images one at a time when true, in parallel when false.
+                      Unset follows AKS: parallel from Kubernetes 1.31, serial before.
+                      Only the aksscriptless provision mode applies it; other modes use the AKS default.
+                    type: boolean
                   topologyManagerPolicy:
                     default: none
                     description: |-
@@ -1740,6 +1746,12 @@ spec:
                       Default: -1
                     format: int64
                     type: integer
+                  serializeImagePulls:
+                    description: |-
+                      serializeImagePulls pulls images one at a time when true, in parallel when false.
+                      Unset follows AKS: parallel from Kubernetes 1.31, serial before.
+                      Only the aksscriptless provision mode applies it; other modes use the AKS default.
+                    type: boolean
                   topologyManagerPolicy:
                     default: none
                     description: |-

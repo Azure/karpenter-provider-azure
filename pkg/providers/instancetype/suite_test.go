@@ -1845,6 +1845,7 @@ var _ = Describe("InstanceType Provider", func() {
 					ContainerLogMaxSize:         lo.ToPtr("42Mi"),
 					ContainerLogMaxFiles:        lo.ToPtr[int32](13),
 					PodPidsLimit:                lo.ToPtr[int64](99),
+					SerializeImagePulls:         lo.ToPtr(true),
 				}
 
 				ExpectApplied(ctx, env.Client, nodePool, nodeClass)
@@ -1865,6 +1866,7 @@ var _ = Describe("InstanceType Provider", func() {
 					"cpu-manager-policy":      "static",
 					"container-log-max-files": "13",
 					"pod-max-pids":            "99",
+					"serialize-image-pulls":   "true",
 				}
 
 				ExpectKubeletFlags(azureEnv, customData, expectedFlags)
