@@ -53,6 +53,9 @@ func getBaseKubeletFlags() map[string]string {
 	// removed --network-plugin=cni (not in 1.24?)
 	// removed --azure-container-registry-config (not in 1.30)
 	// removed --keep-terminated-pod-volumes (not in 1.31)
+	// --rotate-server-certificates: serving certificate rotation is enabled in cse_cmd.sh.gtpl, but the
+	// node's CSE only drops --tls-cert-file/--tls-private-key-file and adds the kubelet-serving-ca label;
+	// it expects this flag to already be set (as AKS sets it for VMSS node pools).
 	return map[string]string{
 		"--address":                           "0.0.0.0",
 		"--anonymous-auth":                    "false",
@@ -79,6 +82,7 @@ func getBaseKubeletFlags() map[string]string {
 		"--read-only-port":                    "0",
 		"--resolv-conf":                       "/run/systemd/resolve/resolv.conf",
 		"--rotate-certificates":               "true",
+		"--rotate-server-certificates":        "true",
 		"--streaming-connection-idle-timeout": "4h",
 		"--tls-cert-file":                     "/etc/kubernetes/certs/kubeletserver.crt",
 		"--tls-cipher-suites":                 "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_RSA_WITH_AES_256_GCM_SHA384,TLS_RSA_WITH_AES_128_GCM_SHA256",
