@@ -55,6 +55,7 @@ const (
 	errMsgRegionalQuotaExceeded             = "regional on-demand vCPU quota limit for subscription has been reached. To scale beyond this limit, please review the quota increase process here: https://learn.microsoft.com/en-us/azure/quotas/regional-quota-requests"
 	errMsgSKUNotAvailableForSubscriptionFmt = "VM size %s is not supported for this subscription in this location, for more details please visit: https://aka.ms/aks/vm-size-selector"
 	errMsgInvalidAvailabilityZoneFmt        = "availability zone %s is not supported for instance type %s (will try another available placement)"
+	errMsgRequestDisallowedByPolicyFmt      = "creating instance type %s was denied by Azure Policy (RequestDisallowedByPolicy), will try another instance type"
 )
 
 var (
