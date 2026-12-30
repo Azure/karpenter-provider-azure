@@ -10,6 +10,8 @@ github.com/Azure/azure-sdk-for-go v68.0.0+incompatible h1:fcYLmCpyNYRnvJbPerq7U0
 github.com/Azure/azure-sdk-for-go v68.0.0+incompatible/go.mod h1:9XXNKU+eRnpl9moKnB4QOLf1HestfXbmab5FXxiDBjc=
 github.com/Azure/azure-sdk-for-go-extensions v0.7.1-0.20261229203304-4e6a1e99f82c h1:EILHvdM61UPV3pep0vEj7yZBkVyGiTXN7YYFsKNtKLA=
 github.com/Azure/azure-sdk-for-go-extensions v0.7.1-0.20261229203304-4e6a1e99f82c/go.mod h1:f/wRrqvvh197V5r4jGADV7528UdO/zfL+/Ud92BMSag=
+github.com/Azure/azure-sdk-for-go-extensions v0.7.1-0.20261230031021-ca740713decd h1:4FlRXngMOKmlK9NDK/DGq440sDxswl2E1dPcgzTX1gg=
+github.com/Azure/azure-sdk-for-go-extensions v0.7.1-0.20261230031021-ca740713decd/go.mod h1:f/wRrqvvh197V5r4jGADV7528UdO/zfL+/Ud92BMSag=
 github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0 h1:5H6YRLGMoC8z5aXpxqcD6FfswI8mwoVNHSecvIoazt4=
 github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0/go.mod h1:Sk63W6X/TElfcE2BknMYg0Q9JuCpebgjnHcbs5md4NM=
 github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0 h1:w3gDUJlJ0BfBsHH02DCBDwbkmMSXJqBj6nBOCo9iocY=

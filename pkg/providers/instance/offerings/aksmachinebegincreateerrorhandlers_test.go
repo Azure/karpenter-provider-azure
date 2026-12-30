@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
 	"github.com/Azure/skewer"
 	. "github.com/onsi/gomega"
+	gocache "github.com/patrickmn/go-cache"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	cloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
@@ -300,9 +302,14 @@ func TestHandleMachineAPISyncErrors(t *testing.T) {
 }
 
 func TestHandleMachineAPISyncHardwareClusterResponseError(t *testing.T) {
-	handler := newTestAKSMachineBeginCreateErrorHandler()
+	singleOfferingCache := gocache.New(gocache.NoExpiration, gocache.NoExpiration)
+	handler := NewAKSMachineBeginCreateErrorHandler(cache.NewUnavailableOfferingsWithCache(
+		singleOfferingCache,
+		gocache.New(gocache.NoExpiration, gocache.NoExpiration),
+	))
 	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
 
+	before := time.Now()
 	err := handler.Handle(
 		t.Context(),
 		createDefaultTestSKU(),
@@ -312,6 +319,7 @@ func TestHandleMachineAPISyncHardwareClusterResponseError(t *testing.T) {
 		"",
 		ErrorToHandlableError(createResponseError("InvalidParameter", message)),
 	)
+	after := time.Now()
 
 	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
 	assertOfferingsState(t, handler.unavailableOfferings, "", false,
@@ -322,6 +330,20 @@ func TestHandleMachineAPISyncHardwareClusterResponseError(t *testing.T) {
 			defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
 			defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
 		})
+
+	items := singleOfferingCache.Items()
+	if len(items) != 1 {
+		t.Fatalf("expected one exact cache entry, got %d", len(items))
+	}
+	for key := range items {
+		_, expiration, found := singleOfferingCache.GetWithExpiration(key)
+		if !found {
+			t.Fatal("expected exact cache entry to retain its expiration")
+		}
+		if expiration.Before(before.Add(AllocationFailureTTL)) || expiration.After(after.Add(AllocationFailureTTL)) {
+			t.Fatalf("expected exact cache TTL %s, got expiration %s", AllocationFailureTTL, expiration)
+		}
+	}
 }
 
 // TestMachineAPISyncErrorMatcherFunctions tests the individual matcher functions directly.
