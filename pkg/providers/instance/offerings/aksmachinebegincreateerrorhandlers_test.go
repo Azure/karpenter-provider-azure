@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/karpenter-provider-azure/pkg/utils/zones"
 	"github.com/Azure/skewer"
 	. "github.com/onsi/gomega"
+	gocache "github.com/patrickmn/go-cache"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	cloudprovider "sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
@@ -164,6 +166,32 @@ func setupAKSMachineBeginCreateErrorTestCases() []aksMachineBeginCreateErrorTest
 			withHandlableError("InvalidAvailabilityZone", "The requested zone is not supported.").
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
+		newAKSMachineBeginCreateErrorTestCase("VM size unavailable in eligible regional hardware clusters for spot").
+			withInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand, regionalSpot).
+			withZoneAndCapacity(zones.Regional, karpv1.CapacityTypeSpot).
+			withHandlableError("InvalidParameter", fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)).
+			expectError(fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot)).
+			expectAvailable(
+				offeringInformation(zones.Regional, karpv1.CapacityTypeSpot, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+			).
+			build(),
+		newAKSMachineBeginCreateErrorTestCase("Hardware-cluster error naming another VM size is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", "The requested VM size 'Standard_D4als_v6' is not available in the hardware clusters the VM can be allocated in.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newAKSMachineBeginCreateErrorTestCase("Unrelated InvalidParameter is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", "The selected VM size does not support the requested disk configuration.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
 		newAKSMachineBeginCreateErrorTestCase("VMSizeNotSupported").
 			withInstanceType(zone2OnDemand, zone3Spot, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
@@ -270,6 +298,51 @@ func TestHandleMachineAPISyncErrors(t *testing.T) {
 			assertHandledError(t, err, tc.expectedErr, tc.expectedReason)
 			assertOfferingsState(t, handler.unavailableOfferings, tc.capacityReservationGroupID, tc.he.Code == aksMachineAvailabilityZoneNotSupportedCode, tc.expectedUnavailableOfferingsInformation, tc.expectedAvailableOfferingsInformation)
 		})
+	}
+}
+
+func TestHandleMachineAPISyncHardwareClusterResponseError(t *testing.T) {
+	singleOfferingCache := gocache.New(gocache.NoExpiration, gocache.NoExpiration)
+	handler := NewAKSMachineBeginCreateErrorHandler(cache.NewUnavailableOfferingsWithCache(
+		singleOfferingCache,
+		gocache.New(gocache.NoExpiration, gocache.NoExpiration),
+	))
+	message := fmt.Sprintf("The requested VM size '%s' is not available in the hardware clusters the VM can be allocated in.", testInstanceName)
+
+	before := time.Now()
+	err := handler.Handle(
+		t.Context(),
+		createDefaultTestSKU(),
+		createInstanceType(zone2OnDemand, zone2Spot, zone3OnDemand, regionalOnDemand),
+		testZone2,
+		karpv1.CapacityTypeOnDemand,
+		"",
+		ErrorToHandlableError(createResponseError("InvalidParameter", message)),
+	)
+	after := time.Now()
+
+	assertHandledError(t, err, fmt.Errorf("the requested VM size %s is unavailable in the selected placement (will try another eligible offering)", testInstanceName), SKUNotAvailableReason)
+	assertOfferingsState(t, handler.unavailableOfferings, "", false,
+		[]offeringToCheck{defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand)},
+		[]offeringToCheck{
+			offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D16s_v3", "D16s_v3", testInstanceFamilyName, "16"),
+			defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+			defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+			defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+		})
+
+	items := singleOfferingCache.Items()
+	if len(items) != 1 {
+		t.Fatalf("expected one exact cache entry, got %d", len(items))
+	}
+	for key := range items {
+		_, expiration, found := singleOfferingCache.GetWithExpiration(key)
+		if !found {
+			t.Fatal("expected exact cache entry to retain its expiration")
+		}
+		if expiration.Before(before.Add(AllocationFailureTTL)) || expiration.After(after.Add(AllocationFailureTTL)) {
+			t.Fatalf("expected exact cache TTL %s, got expiration %s", AllocationFailureTTL, expiration)
+		}
 	}
 }
 

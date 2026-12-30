@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 
+	sdkerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/karpenter-provider-azure/pkg/cache"
 	"github.com/Azure/skewer"
@@ -77,6 +78,12 @@ func NewAKSMachineBeginCreateErrorHandler(unavailableOfferings *cache.Unavailabl
 					return he.Code == aksMachineAvailabilityZoneNotSupportedCode
 				},
 				handle: handleInvalidAvailabilityZoneError,
+			},
+			{
+				match: func(he *HandlableError) bool {
+					return he != nil && he.Code == sdkerrors.InvalidParameterErrorCode
+				},
+				handle: handleVMSizeUnavailableInHardwareClustersError,
 			},
 			{
 				match:  isSKUNotAvailableForSubscription,

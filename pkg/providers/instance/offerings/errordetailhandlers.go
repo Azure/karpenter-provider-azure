@@ -54,6 +54,10 @@ func NewErrorDetailHandler(unavailableOfferings *cache.UnavailableOfferings) *Er
 				handle: handleInvalidAvailabilityZoneError,
 			},
 			{
+				match:  sdkerrors.VMSizeUnavailableInHardwareClustersOccurredInErrorDetail,
+				handle: handleVMSizeUnavailableInHardwareClustersError,
+			},
+			{
 				match:  sdkerrors.LowPriorityQuotaHasBeenReachedInErrorDetail,
 				handle: handleLowPriorityQuotaError,
 			},
