@@ -125,19 +125,21 @@ func (r *NodeImageReconciler) Reconcile(ctx context.Context, nodeClass *v1beta1.
 		return reconcile.Result{}, nil
 	}
 
+	// Get the latest version before validating a pin, so that a pin to the latest version is accepted
+	// even when the status does not have it yet (for example, on a newly created AKSNodeClass).
+	latestImageVersion, err := r.nodeImageProvider.GetLatestVersion(ctx, nodeClass)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("getting latest node image version, %w", err)
+	}
+
 	reqImgVer, reqK8sVer := requestedVersions(nodeClass)
-	if reqImgVer != "" && !validatePinning(reqImgVer, reqK8sVer, nodeClass) {
+	if reqImgVer != "" && !validatePinning(reqImgVer, reqK8sVer, latestImageVersion, nodeClass) {
 		return reconcile.Result{RequeueAfter: requeueTime}, nil
 	}
 
 	// Unpinning occurs when no requested image version is specified and the current image is pinned.
 	// Note: Unpinning restores the images to what is returned by List, not necessarily the latest version from GetLatestVersion.
 	unpinning := reqImgVer == "" && nodeClass.StatusConditions().Get(v1beta1.ConditionTypeImagesReady).Reason == nodeImageVersionPinnedReason
-
-	latestImageVersion, err := r.nodeImageProvider.GetLatestVersion(ctx, nodeClass)
-	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("getting latest node image version, %w", err)
-	}
 
 	nodeImages, err := r.nodeImageProvider.List(ctx, nodeClass)
 	if err != nil {
@@ -363,7 +365,8 @@ func parseVersion(imageID string) string {
 }
 
 // ValidatePinning validates that the request image/ kubernetes version pair is acceptable.
-func validatePinning(reqImgVer, reqK8sVer string, nodeClass *v1beta1.AKSNodeClass) bool {
+// latestImageVersion is the latest version just returned by the node image provider.
+func validatePinning(reqImgVer, reqK8sVer, latestImageVersion string, nodeClass *v1beta1.AKSNodeClass) bool {
 	currentImgVer := ""
 	if len(nodeClass.Status.Images) > 0 {
 		currentImgVer = parseVersion(nodeClass.Status.Images[0].ID)
@@ -376,7 +379,7 @@ func validatePinning(reqImgVer, reqK8sVer string, nodeClass *v1beta1.AKSNodeClas
 
 	// We already check that the Kubernetes version matches the current version before considering the pinning to current or latest image version valid,
 	// so we just need to check the Kubernetes version ready state.
-	if reqImgVer == currentImgVer || reqImgVer == latestImgVer {
+	if reqImgVer == currentImgVer || reqImgVer == latestImgVer || reqImgVer == latestImageVersion {
 		return nodeClass.StatusConditions().Get(v1beta1.ConditionTypeKubernetesVersionReady).IsTrue()
 	}
 
