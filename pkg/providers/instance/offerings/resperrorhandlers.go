@@ -52,6 +52,13 @@ func NewResponseErrorHandler(unavailableOfferings *cache.UnavailableOfferings) *
 				handle: handleInvalidAvailabilityZoneError,
 			},
 			{
+				match: func(err error) bool {
+					var responseError *azcore.ResponseError
+					return errors.As(err, &responseError) && isVMSizeNotAvailableInRegionError(responseError.ErrorCode, responseError.Error())
+				},
+				handle: handleVMSizeNotAvailableInRegionError,
+			},
+			{
 				match:  sdkerrors.LowPriorityQuotaHasBeenReached,
 				handle: handleLowPriorityQuotaError,
 			},

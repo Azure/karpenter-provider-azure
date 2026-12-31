@@ -53,6 +53,8 @@ const (
 	errMsgOverconstrainedZonalFmt           = "unable to allocate resources in the selected zone (%s) with %s capacity type and %s VM size. (will try a different zone, capacity type or VM size to fulfill your request)"
 	errMsgOverconstrainedAllocationFmt      = "unable to allocate resources in all zones with %s capacity type and %s VM size. (will try a different capacity type or VM size to fulfill your request)"
 	errMsgRegionalQuotaExceeded             = "regional on-demand vCPU quota limit for subscription has been reached. To scale beyond this limit, please review the quota increase process here: https://learn.microsoft.com/en-us/azure/quotas/regional-quota-requests"
+	errMsgVMSizeNotAvailableInRegionFmt     = "VM size %s is not available in this region, for more details please visit: https://aka.ms/azureskunotavailable"
+	vmSizeNotAvailableInRegionMessageFmt    = "The requested VM size %s is not available in the current region. The sizes available in the current region are: Standard_D2s_v5,Standard_D4s_v5."
 	errMsgSKUNotAvailableForSubscriptionFmt = "VM size %s is not supported for this subscription in this location, for more details please visit: https://aka.ms/aks/vm-size-selector"
 	errMsgInvalidAvailabilityZoneFmt        = "availability zone %s is not supported for instance type %s (will try another available placement)"
 )
@@ -292,4 +294,25 @@ func TestMarkOfferingsUnavailableForPlacementForBothCapacityTypes_CapacityReserv
 	g.Expect(scoped.IsUnavailable(sku, testZone1, karpv1.CapacityTypeOnDemand)).To(BeTrue())
 	g.Expect(scoped.IsUnavailable(sku, testZone2, karpv1.CapacityTypeOnDemand)).To(BeFalse())
 	g.Expect(unavailableOfferings.IsUnavailable(sku, testZone1, karpv1.CapacityTypeOnDemand)).To(BeFalse())
+}
+
+func TestVMSizeNotAvailableInRegionErrorNamesVMSize(t *testing.T) {
+	const size = "Standard_D16s_v5"
+	tests := []struct {
+		name    string
+		message string
+		want    bool
+	}{
+		{"unquoted size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, size), true},
+		{"quoted size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, "'"+size+"'"), true},
+		{"another size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, "Standard_D32s_v5"), false},
+		{"hardware cluster message", "The requested VM size '" + size + "' is not available in the hardware clusters the VM can be allocated in.", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := vmSizeNotAvailableInRegionErrorNamesVMSize(tt.message, size); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
 }

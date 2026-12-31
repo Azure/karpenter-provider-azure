@@ -240,6 +240,55 @@ func handleSKUNotAvailableError(
 	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, err.Error())
 }
 
+const (
+	invalidParameterErrorCode = "InvalidParameter"
+	// From "The requested VM size <size> is not available in the current region. The sizes available in the current region are: <sizes>."
+	vmSizeNotAvailableInRegionPrefix = "The requested VM size "
+	vmSizeNotAvailableInRegionTerm   = " is not available in the current region"
+)
+
+func isVMSizeNotAvailableInRegionError(code, message string) bool {
+	return code == invalidParameterErrorCode && strings.Contains(message, vmSizeNotAvailableInRegionTerm)
+}
+
+// vmSizeNotAvailableInRegionErrorNamesVMSize reports whether the error names vmSize, so an
+// error about another size never marks the attempted one unavailable.
+func vmSizeNotAvailableInRegionErrorNamesVMSize(message, vmSize string) bool {
+	end := strings.Index(message, vmSizeNotAvailableInRegionTerm)
+	if end < 0 {
+		return false
+	}
+	start := strings.LastIndex(message[:end], vmSizeNotAvailableInRegionPrefix)
+	if start < 0 {
+		return false
+	}
+	return strings.EqualFold(strings.Trim(message[start+len(vmSizeNotAvailableInRegionPrefix):end], `'"`), vmSize)
+}
+
+// handleVMSizeNotAvailableInRegionError handles Compute rejecting a VM size that is not available
+// in the region. Like VMSizeNotSupported, this is a regional restriction rather than a capacity
+// shortage, so it blocks every placement for both capacity types.
+func handleVMSizeNotAvailableInRegionError(
+	ctx context.Context,
+	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,
+	sku *skewer.SKU,
+	instanceType *corecloudprovider.InstanceType,
+	zone,
+	capacityType,
+	errorCode,
+	errorMessage string,
+) error {
+	if !vmSizeNotAvailableInRegionErrorNamesVMSize(errorMessage, sku.GetName()) {
+		return nil
+	}
+	markAllPlacementsUnavailableForBothCapacityTypes(ctx, unavailableOfferings, sku, instanceType, SKUNotAvailableReason, SKUNotAvailableOnDemandTTL)
+
+	err := fmt.Errorf(
+		"VM size %s is not available in this region, for more details please visit: https://aka.ms/azureskunotavailable",
+		instanceType.Name)
+	return corecloudprovider.NewCreateError(err, SKUNotAvailableReason, err.Error())
+}
+
 func handleInvalidAvailabilityZoneError(
 	ctx context.Context,
 	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,

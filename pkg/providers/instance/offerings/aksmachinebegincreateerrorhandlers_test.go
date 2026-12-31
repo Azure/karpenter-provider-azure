@@ -164,6 +164,36 @@ func setupAKSMachineBeginCreateErrorTestCases() []aksMachineBeginCreateErrorTest
 			withHandlableError("InvalidAvailabilityZone", "The requested zone is not supported.").
 			expectAvailable(allDefaultTestOfferingInfo()...).
 			build(),
+		newAKSMachineBeginCreateErrorTestCase("VM size not available in the region").
+			withInstanceType(zone2OnDemand, zone3Spot, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, testInstanceName)).
+			expectError(fmt.Errorf(errMsgVMSizeNotAvailableInRegionFmt, testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot),
+			).
+			expectAvailable(
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_E2s_v5", "E2s_v5", "standardEsv5Family", "2"),
+			).
+			build(),
+		newAKSMachineBeginCreateErrorTestCase("VM size not available in the region, naming another size, is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, "Standard_D16s_v5")).
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newAKSMachineBeginCreateErrorTestCase("Unrelated InvalidParameter is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withHandlableError("InvalidParameter", "The value of parameter imageReference is invalid.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
 		newAKSMachineBeginCreateErrorTestCase("VMSizeNotSupported").
 			withInstanceType(zone2OnDemand, zone3Spot, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).

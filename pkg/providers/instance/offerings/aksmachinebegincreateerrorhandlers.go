@@ -79,6 +79,12 @@ func NewAKSMachineBeginCreateErrorHandler(unavailableOfferings *cache.Unavailabl
 				handle: handleInvalidAvailabilityZoneError,
 			},
 			{
+				match: func(he *HandlableError) bool {
+					return isVMSizeNotAvailableInRegionError(he.Code, he.Message)
+				},
+				handle: handleVMSizeNotAvailableInRegionError,
+			},
+			{
 				match:  isSKUNotAvailableForSubscription,
 				handle: handleSKUNotAvailableForSubscriptionError,
 			},

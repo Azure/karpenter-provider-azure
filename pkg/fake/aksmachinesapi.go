@@ -153,6 +153,15 @@ func AKSMachineAPIProvisioningErrorSkuNotAvailable(sku string, location string) 
 	}
 }
 
+// AKSMachineAPIProvisioningErrorVMSizeNotAvailableInRegion returns Compute's error for a VM size
+// that is not available in the region.
+func AKSMachineAPIProvisioningErrorVMSizeNotAvailableInRegion(vmSize string) *armcontainerservice.ErrorDetail {
+	return &armcontainerservice.ErrorDetail{
+		Code:    lo.ToPtr("InvalidParameter"),
+		Message: lo.ToPtr(fmt.Sprintf("The requested VM size %s is not available in the current region. The sizes available in the current region are: Standard_D2s_v3,Standard_D4s_v3.", vmSize)),
+	}
+}
+
 func AKSMachineAPIProvisioningErrorLowPriorityCoresQuota(location string) *armcontainerservice.ErrorDetail {
 	return &armcontainerservice.ErrorDetail{
 		Code:    lo.ToPtr("QuotaExceeded"),
