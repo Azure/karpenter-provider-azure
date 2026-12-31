@@ -25,13 +25,13 @@ See more details on functionality and configuration options in [Karpenter docume
 
 ## Installation
 
-Azure Karpenter works with an [Azure Kubernetes Services (AKS)](https://azure.microsoft.com/products/kubernetes-service) cluster through several deployment options:
+Azure Karpenter works with an [Azure Kubernetes Services (AKS)](https://azure.microsoft.com/products/kubernetes-service) cluster through several deployment options: NAP, AKS Automatic, and self-hosted.
 
 ### Node Auto Provisioning (NAP)
 
 Karpenter is deployed by AKS as a managed service, similar to managed Cluster Autoscaler. This is the recommended option for most users, coming with perks such as:
 
-- Hands-free management. Examples of duties relieved include:
+- Hands-free management. For example, NAP users don't need to worry about:
   - Token rotations
   - Deployment charts management
   - Karpenter version updates
@@ -90,7 +90,7 @@ This open-source project is subject to best-effort support by project maintainer
 
 Check out [contributions guide](https://github.com/Azure/karpenter-provider-azure/blob/main/CONTRIBUTING.md) and [open source maintainship in the age of AI](https://kubernetes.io/blog/2026/06/26/open-source-maintainership-in-the-age-of-ai/) (new).
 
-Azure Karpenter (this project) implements [kubernetes-sigs/karpenter](https://github.com/kubernetes-sigs/karpenter) ("Karpenter Core"), integrating it with Azure infrastructure and AKS-specific features. Capabilities that can be shared with other cloud providers should be contributed to the core project.
+Azure Karpenter (this project) uses [kubernetes-sigs/karpenter](https://github.com/kubernetes-sigs/karpenter) ("Karpenter Core"), integrating it with Azure infrastructure and AKS-specific features. Capabilities that can be shared with other cloud providers should be contributed to the core project.
 
 ### Code of Conduct
 
