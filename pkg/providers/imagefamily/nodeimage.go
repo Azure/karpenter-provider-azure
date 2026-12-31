@@ -60,6 +60,8 @@ type NodeImage struct {
 
 type NodeImageProvider interface {
 	List(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) ([]NodeImage, error)
+	// Refresh lists the available NodeImages from the gallery, bypassing the List cache, and stores the result in it.
+	Refresh(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) ([]NodeImage, error)
 	// GetLatestVersion returns the latest image version available for the NodeClass.
 	GetLatestVersion(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) (string, error)
 }
@@ -101,7 +103,13 @@ func NewProvider(versionsClient types.CommunityGalleryImageVersionsAPI, location
 
 // Returns the list of available NodeImages for the given AKSNodeClass sorted in priority ordering
 func (p *provider) List(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) ([]NodeImage, error) {
-	return p.listNodeImages(ctx, nodeClass, true)
+	return p.listNodeImages(ctx, nodeClass, true, true)
+}
+
+// Refresh lists the available NodeImages from the gallery, bypassing the List cache, and stores the result in it
+// so subsequent List calls observe the refreshed images.
+func (p *provider) Refresh(ctx context.Context, nodeClass *v1beta1.AKSNodeClass) ([]NodeImage, error) {
+	return p.listNodeImages(ctx, nodeClass, false, true)
 }
 
 // GetLatestVersion returns the latest image version available for the NodeClass.
@@ -125,7 +133,7 @@ func (p *provider) GetLatestVersion(ctx context.Context, nodeClass *v1beta1.AKSN
 	}
 
 	latestImage.lastAttempt = p.clock.Now()
-	nodeImages, err := p.listNodeImages(ctx, nodeClass, false)
+	nodeImages, err := p.listNodeImages(ctx, nodeClass, false, false)
 	if err != nil {
 		// If the last successful update was recent enough, use it instead of failing immediately.
 		if sinceLastUpdate < LatestImageGracePeriod {
@@ -176,7 +184,7 @@ func (p *provider) getLatestImageState(ctx context.Context, nodeClass *v1beta1.A
 	return latestImage, nil
 }
 
-func (p *provider) listNodeImages(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, useCache bool) ([]NodeImage, error) {
+func (p *provider) listNodeImages(ctx context.Context, nodeClass *v1beta1.AKSNodeClass, readCache, writeCache bool) ([]NodeImage, error) {
 	// TODO: refactor to be part of construction, since this is a karpenter setting and won't change across the process.
 	useSIG := options.FromContext(ctx).UseSIG
 
@@ -196,12 +204,11 @@ func (p *provider) listNodeImages(ctx context.Context, nodeClass *v1beta1.AKSNod
 
 	supportedImages := getSupportedImages(nodeClass.Spec.ImageFamily, nodeClass.Spec.FIPSMode, kubernetesVersion, useSIG, nodeClass.IsTrustedLaunchEnabled(), nodeClass.IsKataEnabled())
 
-	var key string
-	if useCache {
-		key, err = p.cacheKey(supportedImages, kubernetesVersion)
-		if err != nil {
-			return []NodeImage{}, err
-		}
+	key, err := p.cacheKey(supportedImages, kubernetesVersion)
+	if err != nil {
+		return []NodeImage{}, err
+	}
+	if readCache {
 		if nodeImages, ok := p.nodeImagesCache.Get(key); ok {
 			return nodeImages.([]NodeImage), nil
 		}
@@ -211,7 +218,7 @@ func (p *provider) listNodeImages(ctx context.Context, nodeClass *v1beta1.AKSNod
 	if err != nil {
 		return []NodeImage{}, err
 	}
-	if useCache {
+	if writeCache {
 		p.nodeImagesCache.Set(key, nodeImages, cache.DefaultExpiration)
 	}
 
