@@ -262,12 +262,14 @@ func vmSizeNotAvailableInRegionErrorNamesVMSize(message, vmSize string) bool {
 	if start < 0 {
 		return false
 	}
-	return strings.EqualFold(strings.Trim(message[start+len(vmSizeNotAvailableInRegionPrefix):end], `'"`), vmSize)
+	// ResponseError.Error() keeps the JSON escaping of the body, so a quoted size can read \"size\".
+	return strings.EqualFold(strings.Trim(message[start+len(vmSizeNotAvailableInRegionPrefix):end], `'"\`), vmSize)
 }
 
 // handleVMSizeNotAvailableInRegionError handles Compute rejecting a VM size that is not available
-// in the region. Like VMSizeNotSupported, this is a regional restriction rather than a capacity
-// shortage, so it blocks every placement for both capacity types.
+// in the region. This is a regional restriction rather than a capacity shortage, so it blocks every
+// placement for both capacity types. The error names only this size, and larger sizes of the same
+// family can still be available, so it does not widen to the VM family.
 func handleVMSizeNotAvailableInRegionError(
 	ctx context.Context,
 	unavailableOfferings *cache.CapacityReservationGroupUnavailableOfferings,
@@ -281,7 +283,14 @@ func handleVMSizeNotAvailableInRegionError(
 	if !vmSizeNotAvailableInRegionErrorNamesVMSize(errorMessage, sku.GetName()) {
 		return nil
 	}
-	markAllPlacementsUnavailableForBothCapacityTypes(ctx, unavailableOfferings, sku, instanceType, SKUNotAvailableReason, SKUNotAvailableOnDemandTTL)
+	zonesToBlock := make(map[string]struct{})
+	for _, offering := range instanceType.Offerings {
+		zonesToBlock[getOfferingZone(offering)] = struct{}{}
+	}
+	for blockedZone := range zonesToBlock {
+		unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, blockedZone, karpv1.CapacityTypeOnDemand, SKUNotAvailableOnDemandTTL)
+		unavailableOfferings.MarkExactUnavailableWithTTL(ctx, SKUNotAvailableReason, sku, blockedZone, karpv1.CapacityTypeSpot, SKUNotAvailableOnDemandTTL)
+	}
 
 	err := fmt.Errorf(
 		"VM size %s is not available in this region, for more details please visit: https://aka.ms/azureskunotavailable",

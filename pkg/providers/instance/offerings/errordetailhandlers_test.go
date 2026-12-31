@@ -194,6 +194,7 @@ func setupErrorDetailTestCases() []errorDetailTestCase {
 			).
 			expectAvailable(
 				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_E2s_v5", "E2s_v5", "standardEsv5Family", "2"),
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D4s_v3", "D4s_v3", testInstanceFamilyName, "4"),
 			).
 			build(),
 		newErrorDetailTestCase("VM size not available in the region, naming another size, is not handled").

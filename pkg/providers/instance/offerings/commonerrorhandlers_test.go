@@ -305,6 +305,7 @@ func TestVMSizeNotAvailableInRegionErrorNamesVMSize(t *testing.T) {
 	}{
 		{"unquoted size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, size), true},
 		{"quoted size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, "'"+size+"'"), true},
+		{"JSON-escaped double-quoted size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, `\"`+size+`\"`), true},
 		{"another size", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, "Standard_D32s_v5"), false},
 		{"hardware cluster message", "The requested VM size '" + size + "' is not available in the hardware clusters the VM can be allocated in.", false},
 	}

@@ -249,6 +249,18 @@ func setupTestCases() []responseErrorTestCase {
 			).
 			expectAvailable(
 				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_E2s_v5", "E2s_v5", "standardEsv5Family", "2"),
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D4s_v3", "D4s_v3", testInstanceFamilyName, "4"),
+			).
+			build(),
+		newTestCase("VM size not available in the region, double-quoted in the JSON body").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, `\"`+testInstanceName+`\"`)).
+			expectError(fmt.Errorf(errMsgVMSizeNotAvailableInRegionFmt, testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot),
 			).
 			build(),
 		newTestCase("VM size not available in the region, naming another size, is not handled").
