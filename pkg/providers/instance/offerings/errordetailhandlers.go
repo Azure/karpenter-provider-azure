@@ -54,6 +54,12 @@ func NewErrorDetailHandler(unavailableOfferings *cache.UnavailableOfferings) *Er
 				handle: handleInvalidAvailabilityZoneError,
 			},
 			{
+				match: func(detail armcontainerservice.ErrorDetail) bool {
+					return isVMSizeNotAvailableInRegionError(lo.FromPtr(detail.Code), lo.FromPtr(detail.Message))
+				},
+				handle: handleVMSizeNotAvailableInRegionError,
+			},
+			{
 				match:  sdkerrors.LowPriorityQuotaHasBeenReachedInErrorDetail,
 				handle: handleLowPriorityQuotaError,
 			},

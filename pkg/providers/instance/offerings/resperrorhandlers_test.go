@@ -233,6 +233,48 @@ func setupTestCases() []responseErrorTestCase {
 				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
 			).
 			build(),
+		newTestCase("VM size not available in the region").
+			withInstanceType(zone2OnDemand, zone3Spot, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, testInstanceName)).
+			expectError(fmt.Errorf(errMsgVMSizeNotAvailableInRegionFmt, testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(testZone3, karpv1.CapacityTypeSpot),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot),
+			).
+			expectAvailable(
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_E2s_v5", "E2s_v5", "standardEsv5Family", "2"),
+				offeringInformation(testZone2, karpv1.CapacityTypeOnDemand, "Standard_D4s_v3", "D4s_v3", testInstanceFamilyName, "4"),
+			).
+			build(),
+		newTestCase("VM size not available in the region, double-quoted in the JSON body").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, `\"`+testInstanceName+`\"`)).
+			expectError(fmt.Errorf(errMsgVMSizeNotAvailableInRegionFmt, testInstanceName)).
+			expectReason(SKUNotAvailableReason).
+			expectUnavailable(
+				defaultTestOfferingInfo(testZone2, karpv1.CapacityTypeOnDemand),
+				defaultTestOfferingInfo(zones.Regional, karpv1.CapacityTypeSpot),
+			).
+			build(),
+		newTestCase("VM size not available in the region, naming another size, is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", fmt.Sprintf(vmSizeNotAvailableInRegionMessageFmt, "Standard_D16s_v5")).
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
+		newTestCase("Unrelated InvalidParameter is not handled").
+			withInstanceType(zone2OnDemand, regionalOnDemand).
+			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).
+			withResponseError("InvalidParameter", "The value of parameter imageReference is invalid.").
+			expectAvailable(allDefaultTestOfferingInfo()...).
+			build(),
 		newTestCase("Unrelated error mentioning invalid availability zone is not handled").
 			withInstanceType(zone2OnDemand, regionalOnDemand).
 			withZoneAndCapacity(testZone2, karpv1.CapacityTypeOnDemand).

@@ -1017,6 +1017,40 @@ var _ = Describe("CloudProvider", func() {
 				})
 			})
 
+			Context("VM size not available in the region", func() {
+				It("should mark only the VM size unavailable in every placement, then use a larger size of the same family", func() {
+					coretest.ReplaceRequirements(nodePool, karpv1.NodeSelectorRequirementWithMinValues{
+						Key:      v1.LabelInstanceTypeStable,
+						Operator: v1.NodeSelectorOpIn,
+						Values:   []string{"Standard_D2s_v3", "Standard_D4s_v3"},
+					})
+					ExpectApplied(ctx, env.Client, nodePool, nodeClass)
+					azureEnv.AKSMachinesAPI.AfterPollProvisioningErrorOverride = fake.AKSMachineAPIProvisioningErrorVMSizeNotAvailableInRegion("Standard_D2s_v3")
+
+					pod := coretest.UnschedulablePod()
+					ExpectProvisionedAndWaitForPromises(ctx, env.Client, cluster, cloudProvider, coreProvisioner, azureEnv, pod)
+					ExpectNotScheduled(ctx, env.Client, pod)
+
+					aksMachine := azureEnv.AKSMachinesAPI.AKSMachineCreateOrUpdateBehavior.CalledWithInput.Pop().AKSMachine
+					Expect(lo.FromPtr(aksMachine.Properties.Hardware.VMSize)).To(Equal("Standard_D2s_v3"))
+					sku := fake.MakeSKU("Standard_D2s_v3")
+					for _, zone := range []string{
+						zones.MakeAKSLabelZoneFromARMZone(fake.Region, "1"),
+						zones.MakeAKSLabelZoneFromARMZone(fake.Region, "2"),
+						zones.MakeAKSLabelZoneFromARMZone(fake.Region, "3"),
+						zones.Regional,
+					} {
+						ExpectUnavailable(azureEnv, sku, zone, karpv1.CapacityTypeSpot)
+						ExpectUnavailable(azureEnv, sku, zone, karpv1.CapacityTypeOnDemand)
+					}
+
+					azureEnv.AKSMachinesAPI.AfterPollProvisioningErrorOverride = nil
+					ExpectProvisionedAndWaitForPromises(ctx, env.Client, cluster, cloudProvider, coreProvisioner, azureEnv, pod)
+					node := ExpectScheduled(ctx, env.Client, pod)
+					Expect(node.Labels[v1.LabelInstanceTypeStable]).To(Equal("Standard_D4s_v3"))
+				})
+			})
+
 			// This is from AKS RP frontend errors rather then CRP
 			Context("SKUNotAvailable - AKS Machine API sync phase", func() {
 				AssertUnavailableSync := func(syncErr *azcore.ResponseError, sku *skewer.SKU, capacityType string) {
