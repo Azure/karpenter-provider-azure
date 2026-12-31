@@ -75,7 +75,7 @@ func main() {
 			ctx,
 			op.Manager,
 			op.Clock,
-			op.GetClient(),
+			operator.NewCoreControllerClient(op.GetClient(), options.FromContext(ctx).DisableLoadBalancerExclusionOnTermination),
 			op.EventRecorder,
 			cloudProvider,
 			overlayUndecoratedCloudProvider,

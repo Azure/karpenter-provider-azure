@@ -135,6 +135,12 @@ type Options struct {
 
 	ComputeRecommendationMode string `json:"computeRecommendationMode,omitempty"` // Controls compute recommendation API behavior: "disabled", "log-only" (default), or "enabled".
 
+	// DisableLoadBalancerExclusionOnTermination prevents Karpenter from adding
+	// node.kubernetes.io/exclude-from-external-load-balancers=karpenter when terminating a node,
+	// allowing established connections to finish during graceful pod shutdown.
+	// Pre-existing exclusion labels on Nodes and NodeClaims are preserved.
+	DisableLoadBalancerExclusionOnTermination bool `json:"disableLoadBalancerExclusionOnTermination,omitempty"`
+
 	// computed options; do not set.
 	ParsedDiskEncryptionSetID *arm.ResourceID `json:"-"`
 }
@@ -170,6 +176,7 @@ func (o *Options) AddFlags(fs *coreoptions.FlagSet) {
 	fs.DurationVar(&o.ProviderBatchMaxDuration, "provider-batch-max-duration", env.WithDefaultDuration("PROVIDER_BATCH_MAX_DURATION", 5*time.Second), "Maximum duration for provider batch accumulation. Use Go duration format such as `1s`. Only used on provision mode aksmachineapiheaderbatch.")
 	fs.IntVar(&o.ProviderBatchMaxSize, "provider-batch-max-size", env.WithDefaultInt("PROVIDER_BATCH_MAX_SIZE", consts.AKSMachineAPIHeaderBatchMaxSize), fmt.Sprintf("Maximum number of machines per provider batch (AKS API limit is %d). Only used on provision mode aksmachineapiheaderbatch.", consts.AKSMachineAPIHeaderBatchMaxSize))
 	fs.StringVar(&o.ComputeRecommendationMode, "compute-recommendation-mode", env.WithDefaultString("COMPUTE_RECOMMENDATION_MODE", consts.ComputeRecommendationModeLog), "Controls compute recommendation API behavior: 'disabled' (no API calls), 'log-only' (call and log only), or 'enabled' (use for allocation).")
+	fs.BoolVar(&o.DisableLoadBalancerExclusionOnTermination, "disable-load-balancer-exclusion-on-termination", env.WithDefaultBool("DISABLE_LOAD_BALANCER_EXCLUSION_ON_TERMINATION", false), "Prevents Karpenter from adding node.kubernetes.io/exclude-from-external-load-balancers=karpenter when starting node termination, allowing established connections to finish during graceful pod shutdown. Pre-existing exclusion labels on Nodes and NodeClaims are preserved.")
 
 	additionalTagsFlag := k8sflag.NewMapStringString(&o.AdditionalTags)
 	if err := additionalTagsFlag.Set(env.WithDefaultString("ADDITIONAL_TAGS", "")); err != nil {

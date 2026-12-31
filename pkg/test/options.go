@@ -27,36 +27,37 @@ import (
 )
 
 type OptionsFields struct {
-	ClusterName                    *string
-	ClusterEndpoint                *string
-	KubeletClientTLSBootstrapToken *string
-	LinuxAdminUsername             *string
-	SSHPublicKey                   *string
-	NetworkPlugin                  *string
-	NetworkPluginMode              *string
-	NetworkPolicy                  *string
-	NetworkDataplane               *string
-	VMMemoryOverheadPercent        *float64
-	EnableNodeHardening            *bool
-	NodeIdentities                 []string
-	SubnetID                       *string
-	NodeResourceGroup              *string
-	ProvisionMode                  *string
-	NodeBootstrappingServerURL     *string
-	VnetGUID                       *string
-	KubeletIdentityClientID        *string
-	AdditionalTags                 map[string]string
-	EnableAzureSDKLogging          *bool
-	DiskEncryptionSetID            *string
-	EnableFIPS                     *bool
-	ClusterDNSServiceIP            *string
-	ManageExistingAKSMachines      *bool
-	AKSMachinesPoolName            *string
-	ProviderBatchIdleDuration      *time.Duration
-	ProviderBatchMaxDuration       *time.Duration
-	ProviderBatchMaxSize           *int
-	ComputeRecommendationMode      *string
-	SystemNamespace                *string
+	ClusterName                               *string
+	ClusterEndpoint                           *string
+	KubeletClientTLSBootstrapToken            *string
+	LinuxAdminUsername                        *string
+	SSHPublicKey                              *string
+	NetworkPlugin                             *string
+	NetworkPluginMode                         *string
+	NetworkPolicy                             *string
+	NetworkDataplane                          *string
+	VMMemoryOverheadPercent                   *float64
+	EnableNodeHardening                       *bool
+	NodeIdentities                            []string
+	SubnetID                                  *string
+	NodeResourceGroup                         *string
+	ProvisionMode                             *string
+	NodeBootstrappingServerURL                *string
+	VnetGUID                                  *string
+	KubeletIdentityClientID                   *string
+	AdditionalTags                            map[string]string
+	EnableAzureSDKLogging                     *bool
+	DiskEncryptionSetID                       *string
+	EnableFIPS                                *bool
+	ClusterDNSServiceIP                       *string
+	ManageExistingAKSMachines                 *bool
+	AKSMachinesPoolName                       *string
+	ProviderBatchIdleDuration                 *time.Duration
+	ProviderBatchMaxDuration                  *time.Duration
+	ProviderBatchMaxSize                      *int
+	ComputeRecommendationMode                 *string
+	DisableLoadBalancerExclusionOnTermination *bool
+	SystemNamespace                           *string
 
 	// SIG Flags not required by the self hosted offering
 	UseSIG                  *bool
@@ -104,6 +105,7 @@ func Options(overrides ...OptionsFields) *azoptions.Options {
 		ProviderBatchMaxDuration:       lo.FromPtrOr(options.ProviderBatchMaxDuration, 5*time.Second),
 		ProviderBatchMaxSize:           lo.FromPtrOr(options.ProviderBatchMaxSize, 50),
 		ComputeRecommendationMode:      lo.FromPtrOr(options.ComputeRecommendationMode, "log-only"),
-		SystemNamespace:                lo.FromPtrOr(options.SystemNamespace, ""),
+		DisableLoadBalancerExclusionOnTermination: lo.FromPtrOr(options.DisableLoadBalancerExclusionOnTermination, false),
+		SystemNamespace: lo.FromPtrOr(options.SystemNamespace, ""),
 	}
 }
